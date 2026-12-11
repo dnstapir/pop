@@ -14,8 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	flag "github.com/spf13/pflag"
 	"github.com/spf13/viper"
 

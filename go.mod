@@ -5,7 +5,6 @@ go 1.27.3
 require (
 	github.com/dnstapir/tapir v0.0.0-20261026091124-1fca7e4afbbe
 	github.com/go-playground/validator/v10 v10.30.6
-	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
 	github.com/miekg/dns v1.1.73
 	github.com/ryanuber/columnize v2.1.2+incompatible
