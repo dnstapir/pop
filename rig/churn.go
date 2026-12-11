@@ -33,7 +33,7 @@ type Churn struct {
 // another still carries it, is the case a single feed can never produce.
 func NewChurn(seed int64, poolSize int, feeds ...*Feed) *Churn {
 	pool := make([]string, 0, poolSize)
-	for i := 0; i < poolSize; i++ {
+	for i := range poolSize {
 		pool = append(pool, fmt.Sprintf("churn%02d.example.", i))
 	}
 	return &Churn{feeds: feeds, pool: pool, rng: rand.New(rand.NewSource(seed))}

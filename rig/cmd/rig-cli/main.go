@@ -166,7 +166,7 @@ func logcmd(args []string) {
 
 func labInfo(server string) map[string]string {
 	out := map[string]string{}
-	for _, line := range strings.Split(get(server, "/info"), "\n") {
+	for line := range strings.SplitSeq(get(server, "/info"), "\n") {
 		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
 			out[k] = v
 		}

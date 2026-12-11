@@ -247,7 +247,7 @@ func TestPublishDoesNotMutateRetainedSnapshot(t *testing.T) {
 
 	// The engine publishes repeatedly underneath it, through the real path.
 	feed := pd.Lists["doubtlist"]["feed"]
-	for r := 0; r < 25; r++ {
+	for r := range 25 {
 		name := dns.Fqdn("n" + strconv.Itoa(r) + ".example")
 		feed.Names[name] = tapir.TapirName{Name: name}
 		if _, err := pd.GenerateRpzIxfr(&tapir.TapirMsg{Added: []tapir.Domain{{Name: name}}}); err != nil {

@@ -53,7 +53,7 @@ func TestIxfrChainRebuildsTheZone(t *testing.T) {
 	// Churn: additions, and removals of both a name that was in the baseline
 	// and one added along the way. A chain that only ever grows would not
 	// exercise the removal side of the delta at all.
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		name := fmt.Sprintf("churn%d.example.", i)
 		feed.Set(name, NXDOMAIN)
 		if _, _, err := p.WaitForPresent(name+p.ZoneName, 30*time.Second); err != nil {

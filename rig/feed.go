@@ -18,6 +18,7 @@ package rig
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -85,7 +86,7 @@ func NewFeed(zone string) (*Feed, error) {
 	// and then ask for the same one on UDP, retrying if that number happens to
 	// be taken.
 	var lastErr error
-	for attempt := 0; attempt < 20; attempt++ {
+	for range 20 {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, fmt.Errorf("rig: listening on tcp: %w", err)
@@ -182,11 +183,7 @@ func (f *Feed) Serial() uint32 {
 func (f *Feed) Rules() map[string]Action {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make(map[string]Action, len(f.rules))
-	for k, v := range f.rules {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(f.rules)
 }
 
 // soaLocked builds the zone's SOA. Caller holds f.mu.

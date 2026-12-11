@@ -198,15 +198,13 @@ func TestFeedRulesMatchesWhatIsServed(t *testing.T) {
 // landing mid-transfer must not tear it. Run under -race.
 func TestFeedTransferDoesNotTearUnderConcurrentChange(t *testing.T) {
 	f := newTestFeed(t)
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		f.Set(dns.Fqdn("n"+string(rune('a'+i))+".example"), NXDOMAIN)
 	}
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
@@ -215,9 +213,9 @@ func TestFeedTransferDoesNotTearUnderConcurrentChange(t *testing.T) {
 				f.Set(dns.Fqdn("churn"+string(rune('a'+i%20))+".example"), NODATA)
 			}
 		}
-	}()
+	})
 
-	for i := 0; i < 25; i++ {
+	for range 25 {
 		rrs := axfr(t, f)
 		first := rrs[0].(*dns.SOA)
 		last := rrs[len(rrs)-1].(*dns.SOA)

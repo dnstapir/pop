@@ -202,8 +202,8 @@ func TestChurnAcrossUpstreamsConvergesAndChainAgrees(t *testing.T) {
 		}
 	}()
 
-	for round := 0; round < 8; round++ {
-		for i := 0; i < 3; i++ {
+	for round := range 8 {
+		for range 3 {
 			churn.Step()
 		}
 		if err := waitForRules(p, wantRules(p, churn.Expected()...), 30*time.Second); err != nil {
@@ -279,7 +279,7 @@ func TestBurstChurnLosesNothing(t *testing.T) {
 		}
 	}()
 
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		churn.Step()
 	}
 
@@ -291,7 +291,7 @@ func TestBurstChurnLosesNothing(t *testing.T) {
 
 	// And a second burst on top of the first, from a state that is no longer
 	// quiet.
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		churn.Step()
 	}
 	if err := waitForRules(p, wantRules(p, churn.Expected()...), 60*time.Second); err != nil {
