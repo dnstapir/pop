@@ -75,10 +75,9 @@ the server's NOTIFY loop.
 ## The dependency
 
 Pop requires `github.com/johanix/tdns/v2` and its `core` and `edns0` modules
-at a pseudo-version of tdns PR #1323's head, 6f3d1ed2. `v2/xfr` is not in a
-tagged release yet.
+at a pseudo-version of 4df427bd, the merge of tdns PR #1323. `v2/xfr` is not
+in a tagged release yet.
 
-- The pin moves to the merge commit once #1323 is merged.
 - Pop keeps upstream miekg/dns 1.1.74. xfr builds against it with no replace.
 - quic-go comes in as an indirect dependency, and the binary grows from 21.2
   to 22.4 MB.
