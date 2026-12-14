@@ -51,6 +51,9 @@ type ServicesConf struct {
 		// RPZ, as a duration ("5s"). Unset: DefaultPublishCadence. "0s":
 		// every change is published at once.
 		PublishCadence string
+		// AllowTransfer: who may transfer the RPZ besides the downstreams in
+		// pop-outputs.yaml, as ip-specs ("192.0.2.0/24").
+		AllowTransfer []string
 	}
 
 	// Edm is where pop POSTs the decision behind each name it filters

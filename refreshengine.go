@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net"
-	"strconv"
 	"strings"
 	"time"
 
@@ -317,6 +315,7 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 		case <-refreshTicker.C:
 			ObservationsCh = pd.TapirObservations // stupid kludge
 			pd.edmResync()
+			pd.reportNotifyStatus()
 			// log.Printf("RefEng: ticker. refCounters: %v", refreshCounters)
 			for zone, rc := range refreshCounters {
 				// log.Printf("RefEng: ticker for %s: curref: %d", zone, v.CurRefresh)
@@ -386,14 +385,11 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 						resp.OldSerial = zd.SOA.Serial
 						zd.SOA.Serial = uint32(time.Now().Unix())
 						resp.NewSerial = zd.SOA.Serial
-						rc = refreshCounters[zone]
-						err := pd.NotifyDownstreams()
-						if err != nil {
-							resp.Error = true
-							resp.ErrorMsg = fmt.Sprintf("Error notifying downstreams: %v", err)
-						}
-						resp.Msg = fmt.Sprintf("Zone %s: bumped serial from %d to %d. Notified downstreams: %v",
-							zone, resp.OldSerial, resp.NewSerial, rc.Downstreams)
+						// A source zone's serial is not the RPZ's: there is
+						// nothing new for the RPZ's downstreams to fetch, so
+						// they are not NOTIFYed.
+						resp.Msg = fmt.Sprintf("Zone %s: bumped serial from %d to %d",
+							zone, resp.OldSerial, resp.NewSerial)
 						log.Print(resp.Msg)
 						resp.Status = true
 					} else {
@@ -506,49 +502,4 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 			}
 		}
 	}
-}
-
-func (pd *PopData) NotifyDownstreams() error {
-	pd.Logger.Printf("RefreshEngine: Notifying %d downstreams for RPZ zone %s", len(pd.Downstreams), pd.Rpz.ZoneName)
-	for _, d := range pd.Downstreams {
-		dest := net.JoinHostPort(d.Address, strconv.Itoa(d.Port))
-		csu := tapir.ComponentStatusUpdate{
-			Component: "downstream-notify",
-			Status:    tapir.StatusFail,
-			Msg:       fmt.Sprintf("Notifying downstream %s about new SOA serial (%d) for RPZ zone %s", dest, pd.Rpz.CurrentSerial, pd.Rpz.ZoneName),
-			TimeStamp: time.Now(),
-		}
-
-		m := new(dns.Msg)
-		m.SetNotify(pd.Rpz.ZoneName)
-		pd.Logger.Printf("RefreshEngine: Notifying downstream %s about new SOA serial (%d) for RPZ zone %s", dest, pd.Rpz.CurrentSerial, pd.Rpz.ZoneName)
-		r, err := dns.Exchange(m, dest)
-		if err != nil {
-			// well, we tried
-			csu.Msg = fmt.Sprintf("Error from downstream %s on NOTIFY(%s): %v", dest, pd.Rpz.ZoneName, err)
-			Gconfig.Internal.ComponentStatusCh <- csu
-			pd.Logger.Println(csu.Msg)
-			continue
-		}
-		if r.Opcode != dns.OpcodeNotify {
-			// well, we tried
-			csu.Msg = fmt.Sprintf("Error: not a NOTIFY response from downstream %s on NOTIFY(%s): %s", dest, pd.Rpz.ZoneName, dns.OpcodeToString[r.Opcode])
-			Gconfig.Internal.ComponentStatusCh <- csu
-			pd.Logger.Println(csu.Msg)
-			continue
-
-		} else {
-			if r.Rcode != dns.RcodeSuccess {
-				csu.Msg = fmt.Sprintf("Downstream %s responded with rcode %s to NOTIFY(%s) about new SOA serial (%d)", dest, dns.RcodeToString[r.Rcode], pd.Rpz.ZoneName, pd.Rpz.CurrentSerial)
-				Gconfig.Internal.ComponentStatusCh <- csu
-				pd.Logger.Println(csu.Msg)
-				continue
-			}
-			csu.Status = tapir.StatusOK
-			csu.Msg = fmt.Sprintf("Downstream %s responded correctly to NOTIFY(%s) about new SOA serial (%d)", dest, pd.Rpz.ZoneName, pd.Rpz.CurrentSerial)
-			Gconfig.Internal.ComponentStatusCh <- csu
-			pd.Logger.Println(csu.Msg)
-		}
-	}
-	return nil
 }

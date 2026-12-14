@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 
@@ -31,24 +32,6 @@ var POPExiter = func(args ...interface{}) {
 	log.Printf("POPExiter: [placeholderfunction w/o real cleanup]")
 	log.Printf("POPExiter: Exit message: %s", fmt.Sprintf(args[0].(string), args[1:]...))
 	os.Exit(1)
-}
-
-func (pd *PopData) SaveRpzSerial() error {
-	// Save the current value of pd.Downstreams.Serial to a text file
-	serialFile := viper.GetString("services.rpz.serialcache")
-	if serialFile == "" {
-		log.Fatalf("POPExiter:No serial cache file specified")
-	}
-	// serialData := []byte(fmt.Sprintf("%d", pd.Rpz.CurrentSerial))
-	// err := os.WriteFile(serialFile, serialData, 0644)
-	serialYaml := fmt.Sprintf("current_serial: %d\n", pd.Rpz.CurrentSerial)
-	err := os.WriteFile(serialFile, []byte(serialYaml), 0644) // #nosec G306
-	if err != nil {
-		log.Printf("Error writing YAML serial to file: %v", err)
-	} else {
-		log.Printf("Saved current serial %d to file %s", pd.Rpz.CurrentSerial, serialFile)
-	}
-	return err
 }
 
 // loadAllConfig loads POP's full config into v: the primary config file
@@ -154,11 +137,6 @@ func mainloop(conf *Config, configfile *string, pd *PopData) {
 		var msg string
 		log.Printf("POPExiter: will try to clean up.")
 
-		err := pd.SaveRpzSerial()
-		if err != nil {
-			log.Printf("Error saving RPZ serial: %v", err)
-		}
-
 		switch args[0].(type) {
 		case string:
 			msg = fmt.Sprintf("POPExiter: Exit message: %s",
@@ -185,10 +163,6 @@ func mainloop(conf *Config, configfile *string, pd *PopData) {
 			select {
 			case <-exit:
 				log.Println("mainloop: Exit signal received. Cleaning up.")
-				err := pd.SaveRpzSerial()
-				if err != nil {
-					log.Printf("Error saving RPZ serial: %v", err)
-				}
 				// do whatever we need to do to wrap up nicely
 				wg.Done()
 				// Stop dispatching: we are shutting down. Returning here also
@@ -216,10 +190,6 @@ func mainloop(conf *Config, configfile *string, pd *PopData) {
 				log.Println("mainloop: SIGHUP: viper config reloaded. Note: new sources/policy require a restart to take effect.")
 			case <-conf.Internal.APIStopCh:
 				log.Printf("mainloop: API instruction to stop\n")
-				err := pd.SaveRpzSerial()
-				if err != nil {
-					log.Printf("Error saving RPZ serial: %v", err)
-				}
 				wg.Done()
 				return // see #159 note in the exit case
 			}
@@ -282,6 +252,7 @@ func main() {
 		POPExiter("%v", err)
 	}
 
+	go pd.RunRpzOutput(context.Background())
 	go pd.ConfigUpdater(&Gconfig, stopch) // Note that ConfigUpdater must as early as possible
 	go pd.StatusUpdater(&Gconfig, stopch) // Note that StatusUpdater must as early as possible
 	go pd.RefreshEngine(&Gconfig, stopch)
@@ -299,11 +270,6 @@ func main() {
 		POPExiter("Error from ParseSourcesNG (sources config could not be loaded): %v", err)
 	}
 	log.Println("*** main: Returned from ParseSourcesNG()")
-
-	err = pd.ParseOutputs()
-	if err != nil {
-		POPExiter("Error from ParseOutputs: %v", err)
-	}
 
 	apistopper := make(chan struct{}) //
 	Gconfig.Internal.APIStopCh = apistopper

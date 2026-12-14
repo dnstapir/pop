@@ -142,6 +142,7 @@ type IxfrResult struct {
 // incremental, one section per delta -- SOA(from), the records removed, SOA(to),
 // the records added -- and a trailing SOA. A response whose second record is
 // not a SOA is a whole zone instead, and replaces base rather than amending it.
+// A lone SOA says the client is current.
 func ApplyIXFR(base ZoneBody, rrs []dns.RR) (*IxfrResult, error) {
 	if len(rrs) == 0 {
 		return nil, fmt.Errorf("empty IXFR response")
@@ -152,10 +153,16 @@ func ApplyIXFR(base ZoneBody, rrs []dns.RR) (*IxfrResult, error) {
 			dns.TypeToString[rrs[0].Header().Rrtype])
 	}
 
-	// Whole zone: SOA, records, SOA -- no inner SOA pair.
-	if len(rrs) < 2 {
-		return nil, fmt.Errorf("IXFR response has a SOA and nothing else")
+	// A single SOA: the client is current (RFC 1995 section 2), nothing to
+	// apply.
+	if len(rrs) == 1 {
+		body := ZoneBody{}
+		for k := range base {
+			body[k] = true
+		}
+		return &IxfrResult{Body: body, Incremental: true, Serial: head.Serial}, nil
 	}
+	// Whole zone: SOA, records, SOA -- no inner SOA pair.
 	if _, second := rrs[1].(*dns.SOA); !second {
 		return &IxfrResult{Body: ZoneBodyOf(rrs), Incremental: false, Serial: head.Serial}, nil
 	}

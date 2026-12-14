@@ -4,131 +4,32 @@
 
 package main
 
-// Tests for the immutable-snapshot concurrency model (#149). Three kinds:
-//   - property tests for the pure helpers (pruneIxfrChain, downstreamTracker),
-//   - a concurrency stress test that MUST be run under `go test -race` — it is
-//     the regression test for the concurrent map read/write panic the snapshot
-//     model removes (it would have panicked against the old in-place code),
-//   - an in-process RpzIxfrOut test that drives the real serving code with a
-//     fake dns.ResponseWriter and asserts the emitted IXFR wire structure.
+// Tests for the immutable-snapshot concurrency model (#149):
+//   - snapshot immutability,
+//   - concurrency stress tests that MUST be run under `go test -race` -- the
+//     regression tests for the concurrent map read/write panic the snapshot
+//     model removes (they would have panicked against the old in-place code),
+//   - the reaper's retry when a publish fails.
+//
+// Serving the zone is xfr's; rpzout_test.go tests pop's use of it.
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"log"
-	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dnstapir/tapir"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
 func discardLogger() *log.Logger { return log.New(io.Discard, "", 0) }
-
-// --- pruneIxfrChain --------------------------------------------------------
-
-func chainOf(pairs ...[2]uint32) []RpzIxfr {
-	var c []RpzIxfr
-	for _, p := range pairs {
-		c = append(c, RpzIxfr{FromSerial: p[0], ToSerial: p[1]})
-	}
-	return c
-}
-
-func TestPruneIxfrChain(t *testing.T) {
-	// chain covering serials 1->2->3->4->5 (oldest first)
-	full := chainOf([2]uint32{1, 2}, [2]uint32{2, 3}, [2]uint32{3, 4}, [2]uint32{4, 5})
-
-	tests := []struct {
-		name      string
-		chain     []RpzIxfr
-		low       uint32
-		have      bool
-		wantFroms []uint32 // expected FromSerials after prune
-	}{
-		{
-			name:      "no downstreams -> unchanged",
-			chain:     full,
-			have:      false,
-			wantFroms: []uint32{1, 2, 3, 4},
-		},
-		{
-			name:      "slowest at 1 -> keep everything (all deltas advance past 1)",
-			chain:     full,
-			low:       1,
-			have:      true,
-			wantFroms: []uint32{1, 2, 3, 4},
-		},
-		{
-			name:      "slowest at 3 -> drop deltas fully superseded (ToSerial <= 3)",
-			chain:     full,
-			low:       3,
-			have:      true,
-			wantFroms: []uint32{3, 4}, // 1->2 and 2->3 dropped
-		},
-		{
-			name:      "slowest already at latest -> keep most recent delta only",
-			chain:     full,
-			low:       5,
-			have:      true,
-			wantFroms: []uint32{4},
-		},
-		{
-			name:      "empty chain",
-			chain:     nil,
-			low:       3,
-			have:      true,
-			wantFroms: nil,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := pruneIxfrChain(tc.chain, tc.low, tc.have)
-			var froms []uint32
-			for _, ix := range got {
-				froms = append(froms, ix.FromSerial)
-			}
-			if len(froms) != len(tc.wantFroms) {
-				t.Fatalf("got FromSerials %v, want %v", froms, tc.wantFroms)
-			}
-			for i := range froms {
-				if froms[i] != tc.wantFroms[i] {
-					t.Fatalf("got FromSerials %v, want %v", froms, tc.wantFroms)
-				}
-			}
-		})
-	}
-}
-
-// --- downstreamTracker (under -race) ---------------------------------------
-
-func TestDownstreamTracker(t *testing.T) {
-	tr := newDownstreamTracker()
-
-	if _, have := tr.lowest(); have {
-		t.Fatalf("empty tracker should report no downstreams")
-	}
-
-	tr.record("10.0.0.1", 5)
-	tr.record("10.0.0.2", 3)
-	tr.record("10.0.0.3", 9)
-	low, have := tr.lowest()
-	if !have || low != 3 {
-		t.Fatalf("lowest = %d (have=%v), want 3", low, have)
-	}
-
-	// Concurrent record() + lowest() — meaningful under -race.
-	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
-		wg.Add(2)
-		go func(n int) { defer wg.Done(); tr.record("10.0.0.1", uint32(n)) }(i)
-		go func() { defer wg.Done(); _, _ = tr.lowest() }()
-	}
-	wg.Wait()
-}
 
 // --- snapshot immutability -------------------------------------------------
 
@@ -213,85 +114,14 @@ func TestConcurrentServeAndUpdate(t *testing.T) {
 	wg.Wait()
 }
 
-// --- in-process RpzIxfrOut wire-structure test -----------------------------
-//
-// Drives the real RpzIxfrOut with a fake ResponseWriter and asserts the
-// emitted IXFR has the documented shape:
-//   leading SOA(current) | FROM-SOA | removals | TO-SOA | additions | trailing SOA(current)
-
-func TestRpzIxfrOutStructure(t *testing.T) {
-	pd := newSnapshotTestPopData()
-	pd.downstreamSerials = newDownstreamTracker()
-	pd.ComponentStatusCh = make(chan tapir.ComponentStatusUpdate, 16)
-	// Drain status updates so RpzIxfrOut's sends don't block.
-	go func() {
-		for range pd.ComponentStatusCh {
-		}
-	}()
-
-	soa := mustSOA("rpz.zone.", 3)
-	delRR := mustCNAME("gone.example.rpz.zone.", ".")
-	addRR := mustCNAME("new.example.rpz.zone.", ".")
-	pd.snapshot.Store(&ZoneSnapshot{
-		ZoneName: "rpz.zone.",
-		Serial:   3,
-		SOA:      soa,
-		Data:     map[string]*tapir.RpzName{"new.example.rpz.zone.": {Name: "new.example.", RR: &addRR}},
-		IxfrChain: []RpzIxfr{{
-			FromSerial: 2, ToSerial: 3,
-			Removed: []*tapir.RpzName{{Name: "gone.example.", RR: &delRR}},
-			Added:   []*tapir.RpzName{{Name: "new.example.", RR: &addRR}},
-		}},
-	})
-
-	// IXFR request claiming serial 2.
-	req := new(dns.Msg)
-	req.SetIxfr("rpz.zone.", 2, "mname.", "hostmaster.")
-
-	fw := newFakeXfrWriter()
-	_, _, err := pd.RpzIxfrOut(fw, req)
-	if err != nil {
-		t.Fatalf("RpzIxfrOut error: %v", err)
-	}
-
-	rrs := fw.allRRs()
-	if len(rrs) < 6 {
-		t.Fatalf("expected >=6 RRs in IXFR, got %d: %v", len(rrs), rrs)
-	}
-	// First and last must be SOA at the current serial (3).
-	first, firstOK := rrs[0].(*dns.SOA)
-	last, lastOK := rrs[len(rrs)-1].(*dns.SOA)
-	if !firstOK || first.Serial != 3 {
-		t.Errorf("leading RR should be SOA serial 3, got %v", rrs[0])
-	}
-	if !lastOK || last.Serial != 3 {
-		t.Errorf("trailing RR should be SOA serial 3, got %v", rrs[len(rrs)-1])
-	}
-	// Somewhere in between: FROM-SOA(2) then TO-SOA(3).
-	var sawFrom2, sawTo3 bool
-	for _, rr := range rrs[1 : len(rrs)-1] {
-		if s, ok := rr.(*dns.SOA); ok {
-			if s.Serial == 2 {
-				sawFrom2 = true
-			}
-			if s.Serial == 3 && sawFrom2 {
-				sawTo3 = true
-			}
-		}
-	}
-	if !sawFrom2 || !sawTo3 {
-		t.Errorf("expected FROM-SOA(2) then TO-SOA(3) inside the IXFR; sawFrom2=%v sawTo3=%v", sawFrom2, sawTo3)
-	}
-}
-
 // --- real engine publish path under -race ----------------------------------
 //
 // Closes the gap that TestConcurrentServeAndUpdate left: that test published
 // synthetic snapshots via Store(). This one drives the REAL GenerateRpzIxfr
-// (the engine's incremental publish path — copies snap.Data, applies the
-// delta, builds/prunes the chain, Stores) on a single "engine" goroutine while
-// readers iterate the published snapshot. Under -race this exercises the actual
-// production publish code against concurrent serving.
+// (the engine's incremental publish path -- copies snap.Data, applies the
+// delta, hands it to xfr, Stores) on a single "engine" goroutine while readers
+// iterate pop's snapshot and the version xfr serves. Under -race this
+// exercises the actual production publish code against concurrent serving.
 
 func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 	pd := newSnapshotTestPopData()
@@ -306,9 +136,7 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 		"denylist":  {},
 		"doubtlist": {"feed": {Name: "feed", Type: "doubtlist", Format: "map", Names: map[string]tapir.TapirName{}}},
 	}
-	pd.downstreamSerials = newDownstreamTracker()
-	pd.Downstreams = map[string]RpzDownstream{} // empty -> NotifyDownstreams is a no-op
-	pd.snapshot.Store(&ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1), Data: map[string]*tapir.RpzName{}})
+	mustServe(pd, &ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1), Data: map[string]*tapir.RpzName{}})
 
 	const readers = 6
 	const rounds = 150
@@ -326,7 +154,10 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 					snap := pd.snapshot.Load()
 					for range snap.Data {
 					}
-					for range snap.IxfrChain {
+					served := pd.rpzOut.zone.Snapshot()
+					for range served.Data {
+					}
+					for range served.IxfrChain {
 					}
 				}
 			}
@@ -351,9 +182,14 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	// Sanity: the chain stayed within the hard bound throughout.
-	if snap := pd.snapshot.Load(); len(snap.IxfrChain) > maxIxfrChain {
-		t.Errorf("IxfrChain grew past maxIxfrChain: %d", len(snap.IxfrChain))
+	// Sanity: every round published twice, and the IXFR history stayed
+	// within its bound.
+	served := pd.rpzOut.zone.Snapshot()
+	if want := uint32(1 + 2*rounds); served.Serial != want || pd.snapshot.Load().Serial != want {
+		t.Errorf("xfr serves serial %d and pop holds %d, want both %d", served.Serial, pd.snapshot.Load().Serial, want)
+	}
+	if n := len(served.IxfrChain); n == 0 || n > maxIxfrDeltas {
+		t.Errorf("the IXFR history holds %d deltas, want 1..%d", n, maxIxfrDeltas)
 	}
 }
 
@@ -366,13 +202,13 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 
 func TestReaperRemovalSurvivesAFailedPublish(t *testing.T) {
 	pd := newSnapshotTestPopData()
+	serials := &flakySerials{}
+	pd.rpzOut = mustRpzOut(serials)
 	pd.Policy = PopPolicy{Logger: discardLogger(), AllowlistAction: tapir.ALLOWLIST, DenylistAction: tapir.NODATA,
 		Doubtlist: DoubtlistPolicy{NumSources: 1, NumSourcesAction: tapir.NXDOMAIN}}
-	pd.downstreamSerials = newDownstreamTracker()
-	pd.Downstreams = map[string]RpzDownstream{}
 	pd.ReaperInterval = time.Minute
 
-	// A doubtlist entry due for reaping in the current time slot.
+	// A doubtlist entry due for reaping in the current time slot, served.
 	timekey := timeNowTrunc(pd.ReaperInterval)
 	name := dns.Fqdn("expired.example")
 	feed := &tapir.WBGlist{
@@ -383,9 +219,11 @@ func TestReaperRemovalSurvivesAFailedPublish(t *testing.T) {
 	pd.Lists = map[string]map[string]*tapir.WBGlist{
 		"allowlist": {}, "denylist": {}, "doubtlist": {"feed": feed},
 	}
+	mustServe(pd, &ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1),
+		Data: map[string]*tapir.RpzName{pd.rpzKey(name): pd.rpzName(name, tapir.NXDOMAIN)}})
 
-	// The publish fails: no snapshot has been published yet (pd.snapshot is
-	// the zero value here).
+	// The publish fails: the serial cannot be saved, so xfr will not serve it.
+	serials.fail.Store(true)
 	if err := pd.Reaper(false); err != nil {
 		t.Fatalf("Reaper: %v", err)
 	}
@@ -398,11 +236,12 @@ func TestReaperRemovalSurvivesAFailedPublish(t *testing.T) {
 	if pd.publishTimer() == nil {
 		t.Errorf("the publish failed and no retry is scheduled")
 	}
+	if snap := pd.rpzOut.zone.Snapshot(); snap.Serial != 1 {
+		t.Errorf("xfr serves serial %d after a failed publish, want 1", snap.Serial)
+	}
 
-	// Once a zone is published -- holding the expired name -- the retry
-	// removes it.
-	pd.snapshot.Store(&ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1),
-		Data: map[string]*tapir.RpzName{pd.rpzKey(name): pd.rpzName(name, tapir.NXDOMAIN)}})
+	// Once the serial can be saved again, the retry removes it.
+	serials.fail.Store(false)
 	if err := pd.publishPending(); err != nil {
 		t.Fatalf("publishPending: %v", err)
 	}
@@ -410,8 +249,8 @@ func TestReaperRemovalSurvivesAFailedPublish(t *testing.T) {
 	if _, still := snap.Data[pd.rpzKey(name)]; still {
 		t.Errorf("%q is still served after the retry", name)
 	}
-	if snap.Serial != 2 {
-		t.Errorf("serial %d after the retry, want 2", snap.Serial)
+	if snap.Serial != 2 || pd.rpzOut.zone.Snapshot().Serial != 2 {
+		t.Errorf("serial %d (xfr %d) after the retry, want 2", snap.Serial, pd.rpzOut.zone.Snapshot().Serial)
 	}
 	if len(pd.gate.pending) != 0 {
 		t.Errorf("names still pending after a successful publish: %v", pd.gate.pending)
@@ -427,7 +266,46 @@ func newSnapshotTestPopData() *PopData {
 	pd.Logger = discardLogger()
 	pd.Rpz = RpzData{ZoneName: "rpz.zone.", CurrentSerial: 1}
 	pd.gate = newPublishGate(0)
+	pd.rpzOut = mustRpzOut(nil)
 	return pd
+}
+
+// mustRpzOut is the RPZ rpz.zone. in xfr, which 127.0.0.1 may transfer: with
+// nobody allowed to, xfr keeps no IXFR history.
+func mustRpzOut(serials xfr.SerialStore) *rpzOut {
+	out, err := newRpzOut("rpz.zone.", nil, []string{"127.0.0.1/32"}, serials, discardLogger())
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// mustServe makes snap pop's snapshot and xfr's first version of the RPZ, as
+// the first full rebuild does.
+func mustServe(pd *PopData, snap *ZoneSnapshot) {
+	pd.publishMu.Lock()
+	defer pd.publishMu.Unlock()
+	pd.Rpz.CurrentSerial = snap.Serial
+	serial, err := pd.publishRpz(snap, snap.Data, nil, nil)
+	if err != nil {
+		panic(err)
+	}
+	if serial != snap.Serial {
+		panic(fmt.Sprintf("xfr published serial %d, want %d", serial, snap.Serial))
+	}
+	pd.snapshot.Store(snap)
+}
+
+// flakySerials is a serial store whose saves fail while fail is set.
+type flakySerials struct{ fail atomic.Bool }
+
+func (*flakySerials) Load(string) (uint32, bool, error) { return 0, false, nil }
+
+func (f *flakySerials) Save(string, uint32) error {
+	if f.fail.Load() {
+		return errors.New("no space left on device")
+	}
+	return nil
 }
 
 func mustCNAME(owner, target string) dns.RR {
@@ -445,40 +323,4 @@ func mustSOA(zone string, serial uint32) dns.SOA {
 		Serial:  serial,
 		Refresh: 60, Retry: 60, Expire: 86400, Minttl: 60,
 	}
-}
-
-// fakeXfrWriter captures the dns.Msgs that dns.Transfer.Out writes.
-type fakeXfrWriter struct {
-	mu   sync.Mutex
-	msgs []*dns.Msg
-}
-
-func newFakeXfrWriter() *fakeXfrWriter { return &fakeXfrWriter{} }
-
-func (f *fakeXfrWriter) allRRs() []dns.RR {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []dns.RR
-	for _, m := range f.msgs {
-		out = append(out, m.Answer...)
-	}
-	return out
-}
-
-func (f *fakeXfrWriter) WriteMsg(m *dns.Msg) error {
-	f.mu.Lock()
-	f.msgs = append(f.msgs, m)
-	f.mu.Unlock()
-	return nil
-}
-func (f *fakeXfrWriter) Write(b []byte) (int, error) { return len(b), nil }
-func (f *fakeXfrWriter) Close() error                { return nil }
-func (f *fakeXfrWriter) TsigStatus() error           { return nil }
-func (f *fakeXfrWriter) TsigTimersOnly(bool)         {}
-func (f *fakeXfrWriter) Hijack()                     {}
-func (f *fakeXfrWriter) LocalAddr() net.Addr {
-	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53}
-}
-func (f *fakeXfrWriter) RemoteAddr() net.Addr {
-	return &net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 12345}
 }

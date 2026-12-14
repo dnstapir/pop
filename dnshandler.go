@@ -6,7 +6,6 @@ package main
 
 import (
 	"log"
-	"net"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -30,7 +29,9 @@ func DnsEngine(conf *Config) error {
 		for _, net := range []string{"udp", "tcp"} {
 			go func(addr, net string) {
 				conf.Loggers.Dnsengine.Printf("DnsEngine: serving on %s (%s)\n", addr, net)
-				server := &dns.Server{Addr: addr, Net: net}
+				// xfr's TsigProvider: it checks the TSIG of the requests it
+				// is handed (see rpzOut).
+				server := &dns.Server{Addr: addr, Net: net, TsigProvider: conf.PopData.rpzOut.tsig}
 
 				// Must bump the buffer size of incoming UDP msgs, as updates
 				// may be much larger then queries
@@ -83,11 +84,9 @@ func createHandler(conf *Config) func(w dns.ResponseWriter, r *dns.Msg) {
 		case dns.OpcodeQuery:
 			qtype := r.Question[0].Qtype
 			lg.Printf("Zone %s %s request from %s", qname, dns.TypeToString[qtype], w.RemoteAddr())
-			if qname == pd.Rpz.ZoneName {
-				err := pd.RpzResponder(w, r, qtype, lg)
-				if err != nil {
-					lg.Printf("Error from RpzResponder(): %v", err)
-				}
+			if pd.rpzOut.serves(r) {
+				// SOA, AXFR and IXFR of the RPZ: xfr serves the zone.
+				pd.rpzOut.handler.ServeDNS(w, r)
 			} else if zd, ok := pd.RpzSources[qname]; ok {
 				// The qname is equal to the name of a zone we have
 				err := ApexResponder(w, r, zd, qname, qtype, lg)
@@ -147,59 +146,6 @@ func createHandler(conf *Config) func(w dns.ResponseWriter, r *dns.Msg) {
 				dns.OpcodeToString[r.Opcode])
 		}
 	}
-}
-
-func (pd *PopData) RpzResponder(w dns.ResponseWriter, r *dns.Msg, qtype uint16, lg *log.Logger) error {
-	m := new(dns.Msg)
-	m.SetReply(r)
-	m.MsgHdr.Authoritative = true
-
-	snap := pd.snapshot.Load()
-	if snap == nil {
-		lg.Printf("RpzResponder: no snapshot published yet; refusing")
-		m.MsgHdr.Rcode = dns.RcodeServerFailure
-		return w.WriteMsg(m)
-	}
-
-	downstream, _, err := net.SplitHostPort(w.RemoteAddr().String())
-	if err != nil {
-		lg.Printf("RpzResponder: Error from net.SplitHostPort(): %v", err)
-		return nil
-	}
-
-	switch qtype {
-	case dns.TypeAXFR:
-		lg.Printf("RpzResponder: serving AXFR of %s", snap.ZoneName)
-		_, _, err := pd.rpzAxfrOutFrom(w, r, snap)
-		if err != nil {
-			lg.Printf("RpzResponder: error from RpzAxfrOut() serving zone %s: %v", snap.ZoneName, err)
-		}
-		return nil
-
-	case dns.TypeIXFR:
-		lg.Printf("RpzResponder: %s is our RPZ output", snap.ZoneName)
-		serial, _, err := pd.rpzIxfrOutFrom(w, r, snap)
-		if err != nil {
-			lg.Printf("RpzResponder: error from RpzIxfrOut() serving zone %s: %v", snap.ZoneName, err)
-		}
-		// Track the serial this downstream now holds (own mutex, not pd.mu).
-		pd.downstreamSerials.record(downstream, serial)
-		return nil
-	case dns.TypeSOA:
-		soa := snap.SOA // copy from immutable snapshot
-		m.Answer = append(m.Answer, dns.RR(&soa))
-		m.Ns = append(m.Ns, snap.NSrrs...)
-
-	default:
-		// every apex query we don't want to deal with
-		m.MsgHdr.Rcode = dns.RcodeRefused
-		m.Ns = append(m.Ns, snap.NSrrs...)
-	}
-	err = w.WriteMsg(m)
-	if err != nil {
-		lg.Printf("Error from WriteMsg(): %v", err)
-	}
-	return nil
 }
 
 func ApexResponder(w dns.ResponseWriter, r *dns.Msg, zd *tapir.ZoneData,

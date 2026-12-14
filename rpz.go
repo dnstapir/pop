@@ -116,52 +116,72 @@ func (pd *PopData) GenerateRpzAxfr() error {
 		emit(name)
 	}
 
-	// The rebuild has decided every name there is, so nothing is pending any
-	// more.
-	now := time.Now()
-	pd.gate.pending = map[string]struct{}{}
-	pd.gate.lastPublish = now
-
-	// Publish the new full zone, carrying SOA/NSrrs forward from the current
-	// snapshot (set up by BootstrapRpzOutput). A rebuild that produced the
-	// very same zone is not republished under a new serial: that would make
-	// every downstream transfer it again for nothing.
+	// Publish the new full zone as a change to the one before: xfr keeps it as
+	// one IXFR delta when it is within the IXFR history's bounds, so a
+	// downstream need not transfer the whole zone again for it. The first
+	// full rebuild after startup is the first version xfr serves, and goes
+	// whole. A rebuild that produced the very same zone is not republished
+	// under a new serial: that would make every downstream transfer it again
+	// for nothing.
 	old := pd.snapshot.Load()
-	if old != nil && rpzDataEqual(old.Data, data) {
+	if old == nil {
+		return fmt.Errorf("GenerateRpzAxfr: no snapshot published yet")
+	}
+	removed, added := rpzDiff(old.Data, data)
+	now := time.Now()
+	if pd.rpzOut.published() && len(removed) == 0 && len(added) == 0 {
 		pd.Logger.Printf("GenerateRpzAxfr: rebuild produced identical content for %s; not republishing (serial stays %d)",
-			pd.Rpz.ZoneName, pd.Rpz.CurrentSerial)
+			pd.Rpz.ZoneName, old.Serial)
+		pd.clearPendingLocked(now)
 		// The reasons can have changed even so.
 		pd.edmCompleteLocked(old.Serial, now, decisions)
 		return nil
 	}
-	if old != nil {
-		// Bump from the PUBLISHED serial, not from pd.Rpz.CurrentSerial. The
-		// snapshot is what downstreams actually hold, and it is the only value
-		// that cannot be rewound behind our back -- ParseOutputs re-reads the
-		// serial cache into the counter and runs a second time at startup,
-		// after the zone is already live.
-		//
-		// Not on the first publish: that one carries the serial restored from
-		// the serial cache, which must not be skipped past.
-		pd.Rpz.CurrentSerial = old.Serial + 1
+	serial, err := pd.publishRpz(old, data, removed, added)
+	if err != nil {
+		return fmt.Errorf("GenerateRpzAxfr: %w", err)
 	}
-	snap := &ZoneSnapshot{
-		ZoneName:  pd.Rpz.ZoneName,
-		Serial:    pd.Rpz.CurrentSerial,
-		Data:      data,
-		IxfrChain: nil, // full rebuild invalidates the delta chain
-	}
-	if old != nil {
-		snap.SOA = old.SOA
-		snap.NSrrs = old.NSrrs
-	}
-	snap.SOA.Serial = pd.Rpz.CurrentSerial
-	pd.snapshot.Store(snap)
+	pd.storeSnapshot(old, serial, data)
+	// The rebuild has decided every name there is, so nothing is pending any
+	// more.
+	pd.clearPendingLocked(now)
 
-	pd.Logger.Printf("GenerateRpzAxfr: published snapshot with %d RRs in %s (serial %d)",
-		len(data), pd.Rpz.ZoneName, snap.Serial)
-	pd.edmCompleteLocked(snap.Serial, now, decisions)
-	return pd.NotifyDownstreams()
+	pd.Logger.Printf("GenerateRpzAxfr: published %d rules in %s at serial %d (%d removed, %d added)",
+		len(data), pd.Rpz.ZoneName, serial, len(removed), len(added))
+	pd.edmCompleteLocked(serial, now, decisions)
+	return nil
+}
+
+// rpzDiff is what changes from the zone body from to the body to: the rules
+// taken out and the ones put in. A name whose action changes is in both.
+func rpzDiff(from, to map[string]*tapir.RpzName) (removed, added []*tapir.RpzName) {
+	for key, f := range from {
+		if t, ok := to[key]; !ok || t.Action != f.Action {
+			removed = append(removed, f)
+		}
+	}
+	for key, t := range to {
+		if f, ok := from[key]; !ok || f.Action != t.Action {
+			added = append(added, t)
+		}
+	}
+	return removed, added
+}
+
+// storeSnapshot makes data at serial pop's snapshot: old's SOA and NS, new
+// body. The caller holds publishMu and has just published serial to xfr.
+func (pd *PopData) storeSnapshot(old *ZoneSnapshot, serial uint32, data map[string]*tapir.RpzName) *ZoneSnapshot {
+	snap := &ZoneSnapshot{
+		ZoneName: old.ZoneName,
+		Serial:   serial,
+		SOA:      old.SOA,
+		NSrrs:    old.NSrrs,
+		Data:     data,
+	}
+	snap.SOA.Serial = serial
+	pd.snapshot.Store(snap)
+	pd.Rpz.CurrentSerial = serial
+	return snap
 }
 
 // rpzPublish is what GenerateRpzIxfr did.
@@ -172,8 +192,8 @@ type rpzPublish struct {
 }
 
 // GenerateRpzIxfr decides each name again and publishes the RPZ that follows:
-// one new snapshot, one IXFR delta. With no names it publishes nothing and
-// returns the snapshot being served.
+// one new version, handed to xfr as one delta, and pop's snapshot of it. With
+// no names it publishes nothing and returns the snapshot being served.
 //
 // names are the publication seam's pending names: fully qualified and
 // distinct. The caller holds publishMu (publishPending).
@@ -216,22 +236,8 @@ func (pd *PopData) GenerateRpzIxfr(names []string) (rpzPublish, error) {
 		return rpzPublish{Ixfr: RpzIxfr{FromSerial: snap.Serial, ToSerial: snap.Serial}, Decisions: decisions, Snap: snap}, nil
 	}
 
-	// From the published snapshot, for the same reason as in GenerateRpzAxfr:
-	// pd.Rpz.CurrentSerial can be rewound by a re-run of ParseOutputs, and
-	// publishing a CHANGED zone under a serial a downstream already holds is
-	// exactly the failure #198 is about.
-	curserial := snap.Serial
-	newserial := curserial + 1 // XXX: serial wrap handled separately (see #166)
-	thisixfr := RpzIxfr{
-		FromSerial: curserial,
-		ToSerial:   newserial,
-		Removed:    removeData,
-		Added:      addData,
-	}
-
-	// The next snapshot: a copy of the current Data with the delta applied,
-	// plus a fresh IXFR chain (old + this delta, bounded). The old snapshot is
-	// never mutated.
+	// The next body: a copy of the current Data with the delta applied. The
+	// old snapshot is never mutated.
 	//
 	// The copy is shallow: unchanged entries share the *RpzName pointer with
 	// the old snapshot. This is safe ONLY because a published *RpzName is never
@@ -249,50 +255,23 @@ func (pd *PopData) GenerateRpzIxfr(names []string) (rpzPublish, error) {
 		newData[pd.rpzKey(rpzn.Name)] = rpzn
 	}
 
-	// Fresh chain slice (never append onto the old snapshot's backing array),
-	// oldest-first. Prune deltas all tracked downstreams have moved past, then
-	// hard-bound to the most recent maxIxfrChain as a backstop.
-	newChain := make([]RpzIxfr, 0, len(snap.IxfrChain)+1)
-	newChain = append(newChain, snap.IxfrChain...)
-	newChain = append(newChain, thisixfr)
-	low, have := pd.downstreamSerials.lowest()
-	newChain = pruneIxfrChain(newChain, low, have)
-	if len(newChain) > maxIxfrChain {
-		newChain = newChain[len(newChain)-maxIxfrChain:]
+	// xfr picks the serial: the next one past both the served version and
+	// the serial cache, which it writes before the version is served (#198).
+	newserial, err := pd.publishRpz(snap, newData, removeData, addData)
+	if err != nil {
+		return rpzPublish{}, fmt.Errorf("GenerateRpzIxfr: %w", err)
 	}
-
-	newsnap := &ZoneSnapshot{
-		ZoneName:  snap.ZoneName,
-		Serial:    newserial,
-		SOA:       snap.SOA,
-		NSrrs:     snap.NSrrs,
-		Data:      newData,
-		IxfrChain: newChain,
+	newsnap := pd.storeSnapshot(snap, newserial, newData)
+	thisixfr := RpzIxfr{
+		FromSerial: snap.Serial,
+		ToSerial:   newserial,
+		Removed:    removeData,
+		Added:      addData,
 	}
-	newsnap.SOA.Serial = newserial
-	pd.snapshot.Store(newsnap)
-	pd.Rpz.CurrentSerial = newserial
 
 	if pd.Verbose {
-		pd.Policy.Logger.Printf("GenRpzIxfr: published snapshot serial %d->%d (%d del, %d add); chain has %d IXFRs",
-			curserial, newserial, len(removeData), len(addData), len(newChain))
+		pd.Policy.Logger.Printf("GenRpzIxfr: published serial %d->%d (%d del, %d add)",
+			snap.Serial, newserial, len(removeData), len(addData))
 	}
 	return rpzPublish{Ixfr: thisixfr, Decisions: decisions, Snap: newsnap}, nil
-}
-
-// rpzDataEqual reports whether two published zone bodies are the same.
-//
-// Compared by name and action rather than by the dns.RR pointers, which differ
-// on every rebuild even when the zone does not.
-func rpzDataEqual(a, b map[string]*tapir.RpzName) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for name, ra := range a {
-		rb, ok := b[name]
-		if !ok || ra == nil || rb == nil || ra.Action != rb.Action {
-			return false
-		}
-	}
-	return true
 }

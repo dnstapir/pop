@@ -30,10 +30,11 @@ type PopData struct {
 	DoubtlistedNames  map[string]*tapir.TapirName
 	Policy            PopPolicy
 
-	// snapshot is the immutable, currently-served RPZ zone. Readers (DNS
-	// AXFR/IXFR/SOA handlers, HTTP debug) do snapshot.Load() and read the
-	// returned *ZoneSnapshot lock-free; it is never mutated after publish.
-	// The RefreshEngine goroutine is the sole publisher (snapshot.Store()).
+	// snapshot is the immutable RPZ as pop has decided it, at the serial xfr
+	// serves. Readers (owner-name queries, HTTP debug, the publishers' own
+	// delta) do snapshot.Load() and read the returned *ZoneSnapshot
+	// lock-free; it is never mutated after publish. The publishers
+	// (GenerateRpzAxfr, GenerateRpzIxfr) store it, under publishMu.
 	// See docs/2026-06-02-pop-149-snapshot-concurrency-design.md.
 	snapshot atomic.Pointer[ZoneSnapshot]
 
@@ -50,13 +51,15 @@ type PopData struct {
 	gate      publishGate
 	edm       *edmFeed // nil: no EDM feed configured
 
-	RpzSources        map[string]*tapir.ZoneData // input feeds (generic zones); engine-side
-	Downstreams       map[string]RpzDownstream   // map[ipaddr]RpzDownstream
-	downstreamSerials *downstreamTracker         // SOA serials by downstream IP; own mutex
-	ReaperInterval    time.Duration
-	MqttEngine        *tapir.MqttEngine
-	Verbose           bool
-	Debug             bool
+	// rpzOut is the RPZ in xfr, which serves it and NOTIFYs the downstreams.
+	rpzOut *rpzOut
+
+	RpzSources     map[string]*tapir.ZoneData // input feeds (generic zones); engine-side
+	Downstreams    map[string]RpzDownstream   // map[ipaddr]RpzDownstream; fixed at startup
+	ReaperInterval time.Duration
+	MqttEngine     *tapir.MqttEngine
+	Verbose        bool
+	Debug          bool
 }
 
 type RpzDownstream struct {
@@ -71,6 +74,8 @@ type RpzData struct {
 	ZoneName      string
 }
 
+// RpzIxfr is one publish's change to the RPZ: the rules taken out and the
+// ones put in. xfr keeps the IXFR history; this is what pop hands it.
 type RpzIxfr struct {
 	FromSerial uint32
 	ToSerial   uint32
@@ -78,61 +83,17 @@ type RpzIxfr struct {
 	Added      []*tapir.RpzName
 }
 
-// ZoneSnapshot is the compiled RPZ zone exactly as served. It is built by the
-// RefreshEngine and, once published via PopData.snapshot.Store, is NEVER
-// mutated. Every served field is bundled here so a single atomic pointer load
-// yields a mutually-consistent view. The IXFR FROM/TO inner SOAs are derived
-// from this single SOA (copying it and overriding .Serial), so there is now
-// exactly one authoritative SOA — no dual-SOA drift.
+// ZoneSnapshot is the RPZ as pop has decided it: the base the next delta is
+// computed from, and what owner-name queries are answered from. xfr holds the
+// zone as served, at the same serial. Once published via
+// PopData.snapshot.Store it is NEVER mutated, so a single atomic pointer load
+// yields a mutually-consistent view.
 type ZoneSnapshot struct {
-	ZoneName  string
-	Serial    uint32
-	SOA       dns.SOA
-	NSrrs     []dns.RR
-	Data      map[string]*tapir.RpzName // fresh map per publish
-	IxfrChain []RpzIxfr                 // fresh slice per publish; newest LAST; bounded
-}
-
-// maxIxfrChain bounds the in-memory IXFR delta chain. A downstream further
-// behind than this is served a full AXFR instead. Prevents a slow/dead/spoofed
-// downstream from pinning unbounded memory.
-const maxIxfrChain = 1000
-
-// downstreamTracker records the latest SOA serial each downstream claims to
-// hold. It is written from DNS handler goroutines (so it has its own mutex —
-// it is the one piece of shared state not owned by the engine goroutine) and
-// read by the engine when pruning the IXFR chain.
-type downstreamTracker struct {
-	mu      sync.Mutex
-	serials map[string]uint32
-}
-
-func newDownstreamTracker() *downstreamTracker {
-	return &downstreamTracker{serials: map[string]uint32{}}
-}
-
-func (d *downstreamTracker) record(ip string, serial uint32) {
-	d.mu.Lock()
-	d.serials[ip] = serial
-	d.mu.Unlock()
-}
-
-// lowest returns the smallest serial any tracked downstream claims, and whether
-// there were any downstreams at all. Used to decide how far the IXFR chain can
-// be pruned (we must keep deltas back to the slowest downstream).
-func (d *downstreamTracker) lowest() (uint32, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.serials) == 0 {
-		return 0, false
-	}
-	var low uint32 = ^uint32(0)
-	for _, s := range d.serials {
-		if s < low {
-			low = s
-		}
-	}
-	return low, true
+	ZoneName string
+	Serial   uint32
+	SOA      dns.SOA
+	NSrrs    []dns.RR
+	Data     map[string]*tapir.RpzName // fresh map per publish
 }
 
 type PopPolicy struct {

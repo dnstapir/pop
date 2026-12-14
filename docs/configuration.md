@@ -79,7 +79,8 @@ keystore:
 | `log.verbose` | no | Forwarded to the sources library to enable verbose source logging |
 | `log.debug` | no | Forwarded to the sources library to enable debug source logging |
 | `services.rpz.zonename` | yes | RPZ zone name served to downstream resolvers |
-| `services.rpz.serialcache` | yes | File where the current RPZ serial is persisted across restarts |
+| `services.rpz.serialcache` | yes | File where the RPZ serial is kept across restarts. Each serial is saved in it before it is served |
+| `services.rpz.allowtransfer` | no | Who may transfer the RPZ besides the downstreams in `pop-outputs.yaml`, as a list of ip-specs: a CIDR (`192.0.2.0/24`, `192.0.2.1/32`), a range (`192.0.2.1-192.0.2.9`) or a mask (`192.0.2.0&255.255.255.0`). Anyone else is refused |
 | `services.rpz.publishcadence` | no | Shortest time between two publishes of the RPZ, as a duration (`5s`, the default). Changes within it are published together. `0s` publishes each change at once |
 | `services.edm.url` | no | Where pop POSTs the decision behind each name it filters (see `edmfeed`). Unset: no feed |
 | `services.edm.cacert` | no | CA that EDM's certificate chains to. Unset: the system's |
@@ -201,7 +202,7 @@ outputs:
 | `description` | yes | Human-readable description |
 | `type` | yes | Source list type this output is derived from |
 | `format` | yes | Output format: `rpz` (currently the only supported format) |
-| `downstream` | yes | Downstream resolver address `host:port` to send DNS NOTIFY to |
+| `downstream` | yes | Downstream resolver address `ip:port` to send DNS NOTIFY to. The same address, any port, may transfer the RPZ. Read at startup: a change takes a restart |
 
 ---
 

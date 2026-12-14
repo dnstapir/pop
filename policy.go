@@ -324,33 +324,26 @@ func (pd *PopData) decide(name string) (tapir.Action, Reason) {
 // content under a serial downstreams already held, giving them no reason to
 // transfer it (#198).
 //
-// Publishing owns the serial from here on: GenerateRpzAxfr and GenerateRpzIxfr
-// both derive the next one from the published snapshot.
-func (pd *PopData) loadCachedSerial() {
-	// Read the current value of pd.Downstreams.Serial from a text file
+// Publishing owns the serial from here on: xfr saves each one in the cache
+// before serving it, and moves past the cached one on the first publish. A
+// cache that is there but cannot be read is an error: starting again at 1
+// would reuse serials downstreams have seen.
+func (pd *PopData) loadCachedSerial() error {
+	pd.Rpz.CurrentSerial = 1
 	serialFile := viper.GetString("services.rpz.serialcache")
-
-	if serialFile != "" {
-		serialFile = filepath.Clean(serialFile)
-		serialData, err := os.ReadFile(serialFile)
-		if err != nil {
-			pd.Logger.Printf("Error reading serial from file %s: %v", serialFile, err)
-			pd.Rpz.CurrentSerial = 1
-		} else {
-			var serialYaml struct {
-				CurrentSerial uint32 `yaml:"current_serial"`
-			}
-			err = yaml.Unmarshal(serialData, &serialYaml)
-			if err != nil {
-				pd.Logger.Printf("Error unmarshalling YAML serial data: %v", err)
-				pd.Rpz.CurrentSerial = 1
-			} else {
-				pd.Rpz.CurrentSerial = serialYaml.CurrentSerial
-				pd.Logger.Printf("Loaded serial %d from file %s", pd.Rpz.CurrentSerial, serialFile)
-			}
-		}
-	} else {
+	if serialFile == "" {
 		pd.Logger.Printf("No serial cache file specified, starting serial at 1")
-		pd.Rpz.CurrentSerial = 1
+		return nil
 	}
+	serial, ok, err := serialCache{file: filepath.Clean(serialFile)}.Load(pd.Rpz.ZoneName)
+	switch {
+	case err != nil:
+		return fmt.Errorf("reading the serial cache: %w", err)
+	case !ok:
+		pd.Logger.Printf("No serial in %s yet, starting serial at 1", serialFile)
+	default:
+		pd.Rpz.CurrentSerial = serial
+		pd.Logger.Printf("Loaded serial %d from file %s", serial, serialFile)
+	}
+	return nil
 }
