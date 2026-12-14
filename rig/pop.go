@@ -101,6 +101,14 @@ type PopConfig struct {
 	// StartTimeout bounds how long to wait for pop to answer DNS. Defaults to
 	// 30s.
 	StartTimeout time.Duration
+
+	// PublishCadence is services.rpz.publishcadence ("2s"). Empty: unset, so
+	// pop's default.
+	PublishCadence string
+
+	// EdmURL is where pop POSTs its decisions (services.edm.url). Empty: no
+	// feed.
+	EdmURL string
 }
 
 // Pop is a running pop under test.

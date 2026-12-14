@@ -250,7 +250,7 @@ func TestPublishDoesNotMutateRetainedSnapshot(t *testing.T) {
 	for r := 0; r < 25; r++ {
 		name := dns.Fqdn("n" + strconv.Itoa(r) + ".example")
 		feed.Names[name] = tapir.TapirName{Name: name}
-		if _, err := pd.GenerateRpzIxfr(&tapir.TapirMsg{Added: []tapir.Domain{{Name: name}}}); err != nil {
+		if _, err := pd.GenerateRpzIxfr([]string{name}); err != nil {
 			t.Fatalf("GenerateRpzIxfr: %v", err)
 		}
 	}

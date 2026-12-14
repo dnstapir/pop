@@ -4,7 +4,6 @@
 package main
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/dnstapir/tapir"
@@ -14,20 +13,16 @@ import (
 
 // 1. Iterate over all lists
 // 2. Delete all items from the list that is in the ReaperData bucket for this time slot
-// 3. Delete the bucket from the ReaperData map
-// 4. Generate a new IXFR for the deleted items
-// 5. Send the IXFR to the RPZ
+// 3. Hand the deleted names to the publication seam (publish.go)
+// 4. Delete the bucket from the ReaperData map
 func (pd *PopData) Reaper(full bool) error {
 	timekey := time.Now().Truncate(pd.ReaperInterval)
 	// tpkg := tapir.MqttPkgIn{}
 	tm := tapir.TapirMsg{}
-	// ReaperData buckets to clear, but ONLY after GenerateRpzIxfr publishes the
-	// removals successfully. Deleting names from pd.Lists (so decide() reflects
-	// the removal) must happen BEFORE GenerateRpzIxfr — otherwise decide() still
-	// sees the name listed and emits no delete. But the ReaperData bucket is the
-	// retry source of truth: if the publish fails we must keep it so the next
-	// reaper tick re-attempts the (still-unpublished) removals. So Lists is
-	// mutated in phase 1; ReaperData buckets are cleared in phase 2 on success.
+	// The names leave pd.Lists first, so that decide() reflects the removal
+	// when the seam publishes them. Once the seam holds them, it is the retry
+	// source: it keeps them pending until a publish succeeds. So the buckets
+	// can go as soon as the names are handed over.
 	bucketsToClear := []*tapir.WBGlist{}
 	pd.Logger.Printf("Reaper: working on time slot %s across all lists", timekey.Format(tapir.TimeLayout))
 	for _, listtype := range []string{"allowlist", "doubtlist", "denylist"} {
@@ -71,24 +66,17 @@ func (pd *PopData) Reaper(full bool) error {
 	}
 
 	if len(tm.Removed) > 0 {
-		// GenerateRpzIxfr publishes the new snapshot itself. The names are
-		// already gone from pd.Lists (so decide() reflects the removal); if the
-		// publish fails we keep the ReaperData buckets so the next tick retries.
-		ixfr, err := pd.GenerateRpzIxfr(&tm)
-		if err != nil {
-			return fmt.Errorf("Reaper: GenerateRpzIxfr failed (ReaperData kept for retry): %w", err)
-		}
-		// Publish succeeded: now it is safe to clear the reaper buckets.
+		// The names are gone from pd.Lists, so decide() reflects the removal.
+		// Handing them to the publication seam is what makes them leave the
+		// served zone; the seam keeps them pending until a publish succeeds,
+		// so the ReaperData buckets are no longer needed as the retry source.
+		pd.touchDomains(tm.Removed)
 		pd.mu.Lock()
 		for _, wbgl := range bucketsToClear {
 			delete(wbgl.ReaperData, timekey)
 		}
 		pd.mu.Unlock()
-		if ixfr.FromSerial != ixfr.ToSerial {
-			if err := pd.NotifyDownstreams(); err != nil {
-				pd.Logger.Printf("Reaper: Error from NotifyDownstreams(): %v", err)
-			}
-		}
+		pd.publishSoon(false)
 	}
 	return nil
 }

@@ -20,6 +20,12 @@ services:
    rpz:
       zonename:     rpz.example.                   # REQUIRED. The zone pop serves downstream.
       serialcache:  /var/cache/dnstapir/pop-serial.yaml   # REQUIRED. Serial persisted across restarts.
+      publishcadence: 5s                           # shortest time between two publishes; "0s": each change at once
+   # edm:                                          # where pop POSTs why each name is filtered; unset url: no feed
+   #    url:        https://edm.example:8445
+   #    cacert:     /etc/dnstapir/certs/ca.crt     # CA of EDM's certificate; unset: the system's
+   #    cert:       /etc/dnstapir/certs/pop.crt    # pop's client certificate, with key; unset: none
+   #    key:        /etc/dnstapir/certs/pop.key
    reaper:
       interval:     3600                           # seconds between expiry sweeps of observation data
    refreshengine:
