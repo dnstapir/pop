@@ -184,9 +184,8 @@ func mainloop(conf *Config, configfile *string, pd *PopData) {
 				// logging, Gconfig) is NOT re-applied here, so new sources or
 				// policy do not take effect until restart (tracked separately).
 				// Knobs read from viper at request time do pick up the new
-				// values. We therefore do not claim a zone refresh: the old
-				// RpzRefresh{Name: ""} was a no-op (the engine ignores an empty
-				// zone name).
+				// values. Nothing is refreshed here either: xfr refreshes the
+				// feeds on their own SOA timers and on their NOTIFYs.
 				log.Println("mainloop: SIGHUP: viper config reloaded. Note: new sources/policy require a restart to take effect.")
 			case <-conf.Internal.APIStopCh:
 				log.Printf("mainloop: API instruction to stop\n")

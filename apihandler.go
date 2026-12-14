@@ -432,12 +432,14 @@ func APIdebug(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 		switch dp.Command {
 		case "rrset":
 			log.Printf("TAPIR-POP debug rrset inquiry")
-			if zd, ok := td.RpzSources[dp.Zone]; ok {
-				if owner := &zd.Owners[zd.OwnerIndex[dp.Qname]]; owner != nil {
-					if rrset, ok := owner.RRtypes[dp.Qtype]; ok {
-						resp.RRset = rrset
+			if f := td.rpzIn.feed(dp.Zone); f != nil {
+				// The version xfr serves; nil when none is (not loaded, or
+				// expired).
+				snap := f.zone.Snapshot()
+				if owner := snap.Owner(dp.Qname); owner != nil && owner.RRtypes != nil {
+					if rrset, ok := owner.RRtypes.Get(dp.Qtype); ok {
+						resp.RRset = tapir.RRset{RRs: rrset.RRs}
 					}
-					log.Printf("TAPIR-POP debug rrset: owner: %v", owner)
 				}
 			} else {
 				resp.Msg = fmt.Sprintf("Zone %s is unknown", dp.Zone)
@@ -445,12 +447,15 @@ func APIdebug(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 		case "zonedata":
 			log.Printf("TAPIR-POP debug zone inquiry")
-			if zd, ok := td.RpzSources[dp.Zone]; ok {
-				//			       resp.ZoneData = *zd
-				//			       resp.ZoneData.RRKeepFunc = nil
-				//			       resp.ZoneData.RRParseFunc = nil
-				log.Printf("TAPIR-POP debug zone: name: %s rrs: %d owners: %d", dp.Zone,
-					len(zd.RRs), len(zd.Owners))
+			if f := td.rpzIn.feed(dp.Zone); f != nil {
+				st := f.zone.Status()
+				owners := 0
+				if snap := f.zone.Snapshot(); snap != nil {
+					owners = len(snap.Data)
+				}
+				resp.Msg = fmt.Sprintf("Zone %s: %s, serial %d, %d owners", f.zone.ZoneName, st.State,
+					st.Serial, owners)
+				log.Printf("TAPIR-POP debug zone: %s", resp.Msg)
 			} else {
 				resp.Msg = fmt.Sprintf("Zone %s is unknown", dp.Zone)
 			}

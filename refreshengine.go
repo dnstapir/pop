@@ -10,79 +10,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/miekg/dns"
 	"github.com/spf13/viper"
 
 	"github.com/dnstapir/tapir"
 )
 
-type RpzRefresh struct {
-	Name     string
-	Upstream string
-	//	RRKeepFunc  func(uint16) bool
-	RRParseFunc func(*dns.RR, *tapir.ZoneData) bool
-	// Ingest stages each transfer so that a refresh can be turned into a delta
-	// rather than an ever-growing name set (#197).
-	Ingest   *rpzFeedIngest
-	ZoneType tapir.ZoneType // 1=xfr, 2=map, 3=slice
-	Resp     chan RpzRefreshResult
-}
-
-type RpzRefreshResult struct {
-	Msg      string
-	Error    bool
-	ErrorMsg string
-}
-
-type RefreshCounter struct {
-	Name           string
-	SOARefresh     uint32
-	CurRefresh     uint32
-	IncomingSerial uint32
-	//	RRKeepFunc     func(uint16) bool
-	RRParseFunc func(*dns.RR, *tapir.ZoneData) bool
-	Ingest      *rpzFeedIngest
-	Upstream    string
-	Downstreams []string
-}
-
-// applyUpstreamDelta turns a completed transfer into a delta, applies it to the
-// source's name set, and optionally hands its names to the publication seam.
-//
-// Every path that transfers an RPZ source must call this. The parse function
-// stages into the ingest rather than writing to the source directly (#197), so
-// a transfer that is never committed simply vanishes -- which is exactly what
-// happened when only the periodic-refresh path called it and startup did not.
-//
-// publish is false for the initial transfer of a source, because
-// ParseSourcesNG does a full GenerateRpzAxfr once every source has loaded;
-// publishing per-source there would emit a partial zone.
-func (pd *PopData) applyUpstreamDelta(zone string, ing *rpzFeedIngest, publish bool) {
-	if ing == nil {
-		log.Printf("RefreshEngine: %s: no ingest for this source; the transfer cannot be applied", zone)
-		return
-	}
-	added, removed := ing.Commit()
-	if len(added) == 0 && len(removed) == 0 {
-		log.Printf("RefreshEngine: %s: transfer produced no net change to the name set; nothing to publish", zone)
-		return
-	}
-	log.Printf("RefreshEngine: %s: upstream delta: %d added, %d removed", zone, len(added), len(removed))
-	if !publish {
-		return
-	}
-	pd.touchDomains(added, removed)
-	pd.publishSoon(false)
-}
-
 func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 
 	var ObservationsCh = pd.TapirObservations
 
-	var zonerefch = pd.RpzRefreshCh
 	var rpzcmdch = pd.RpzCommandCh
 
-	var refreshCounters = make(map[string]*RefreshCounter, 5)
 	refreshTicker := time.NewTicker(1 * time.Second)
 
 	reaperStart := time.Now().Truncate(pd.ReaperInterval).Add(pd.ReaperInterval)
@@ -94,28 +32,18 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 	}()
 
 	if !viper.GetBool("services.refreshengine.active") {
-		log.Printf("Refresh Engine is NOT active. Zones will only be updated on receipt on Notifies.")
-		for range zonerefch {
-			// ensure that we keep reading to keep the channel open
-			continue
-		}
+		// The feeds are still pulled by xfr, but nothing applies what they
+		// bring, and nothing is decided or published.
+		log.Printf("Refresh Engine is NOT active. Nothing is decided or published.")
+		<-stopch
+		return
 	} else {
 		log.Printf("RefreshEngine: Starting")
 	}
 
-	var upstream, zone string
-	var downstreams []string
-	var refresh uint32
-	//	var keepfunc func(uint16) bool
-	var parsefunc func(*dns.RR, *tapir.ZoneData) bool
-	var rc *RefreshCounter
-	var updated bool
-	var err error
+	var zone string
 	var cmd RpzCmdData
 	var tpkg tapir.MqttPkgIn
-	var zr RpzRefresh
-
-	resetSoaSerial := viper.GetBool("service.reset_soa_serial")
 
 	for {
 		select {
@@ -174,137 +102,9 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 			}
 			// log.Printf("RefreshEngine: Tapir IntelUpdate: %v", tpkg.Data)
 
-		case zr = <-zonerefch:
-			zone = zr.Name
-			log.Printf("RefreshEngine: Requested to refresh zone \"%s\"", zone)
-			if zone != "" {
-				if zonedata, exist := pd.RpzSources[zone]; exist {
-					log.Printf("RefreshEngine: scheduling immediate refresh for known zone '%s'",
-						zone)
-					if _, known := refreshCounters[zone]; !known {
-						refresh = zonedata.SOA.Refresh
-
-						upstream = zr.Upstream
-						if upstream == "" && zr.Resp != nil {
-							log.Printf("RefreshEngine: %s: Upstream unspecified", zone)
-							zr.Resp <- RpzRefreshResult{Error: true, ErrorMsg: "Upstream unspecified"}
-						}
-
-						parsefunc = zr.RRParseFunc
-						if parsefunc == nil && zr.Resp != nil {
-							log.Printf("RefreshEngine: %s: ParseFunc unspecified", zone)
-							zr.Resp <- RpzRefreshResult{Error: true, ErrorMsg: "ParseFunc unspecified"}
-						}
-
-						refreshCounters[zone] = &RefreshCounter{
-							Name:       zone,
-							SOARefresh: refresh,
-							CurRefresh: 1, // force immediate refresh
-							//							RRKeepFunc:  keepfunc,
-							RRParseFunc: parsefunc,
-							Ingest:      zr.Ingest,
-							Upstream:    upstream,
-							Downstreams: downstreams,
-						}
-					} else {
-						rc = refreshCounters[zone]
-					}
-					updated, err = pd.RpzSources[zone].Refresh(rc.Upstream)
-					if err != nil {
-						log.Printf("RefreshEngine: Error from zone refresh(%s): %v", zone, err)
-						// Same reason as the periodic path: rc.Ingest lives in
-						// refreshCounters across refreshes, so anything a
-						// failed transfer staged would otherwise be committed
-						// by the NEXT one -- names it happened to carry looking
-						// like additions, names it missed like removals.
-						if rc.Ingest != nil {
-							rc.Ingest.Discard()
-						}
-					}
-
-					if updated {
-						if resetSoaSerial {
-							pd.RpzSources[zone].SOA.Serial = uint32(time.Now().Unix())
-							log.Printf("RefreshEngine: %s updated from upstream. Resetting serial to unixtime: %d",
-								zone, pd.RpzSources[zone].SOA.Serial)
-						}
-						pd.applyUpstreamDelta(zone, rc.Ingest, true)
-					}
-					// showing some apex details:
-					log.Printf("Showing some details for zone %s: ", zone)
-					log.Printf("%s SOA: %s", zone, pd.RpzSources[zone].SOA.String())
-					zr.Resp <- RpzRefreshResult{Msg: "all ok"}
-				} else {
-					log.Printf("RefreshEngine: adding the new zone '%s'", zone)
-
-					upstream = zr.Upstream
-					if upstream == "" {
-						log.Printf("RefreshEngine: %s: Upstream unspecified", zone)
-						zr.Resp <- RpzRefreshResult{Error: true, ErrorMsg: "Upstream unspecified"}
-						continue
-					}
-
-					parsefunc = zr.RRParseFunc
-					if parsefunc == nil {
-						log.Printf("RefreshEngine: %s: RRParseFunc unspecified", zone)
-						zr.Resp <- RpzRefreshResult{Error: true, ErrorMsg: "RRParseFunc unspecified"}
-						continue
-					}
-
-					zonedata = &tapir.ZoneData{
-						ZoneName: zone,
-						ZoneType: zr.ZoneType,
-						//						RRKeepFunc:  keepfunc,
-						RRParseFunc: parsefunc,
-						//						RpzData:     map[string]string{}, // must be initialized
-						Logger: log.Default(),
-					}
-					// log.Printf("RefEng: New zone %s, keepfunc: %v", zone, keepfunc)
-					updated, err := zonedata.Refresh(upstream)
-					if err != nil {
-						log.Printf("RefreshEngine: Error from zone refresh(%s): %v", zone, err)
-						zr.Resp <- RpzRefreshResult{Error: true, ErrorMsg: err.Error()}
-						continue
-					}
-
-					refresh = zonedata.SOA.Refresh
-					// Is there a max refresh counter configured, then use it.
-					maxrefresh := uint32(viper.GetInt("service.maxrefresh"))
-					if maxrefresh != 0 && maxrefresh < refresh {
-						refresh = maxrefresh
-					}
-					refreshCounters[zone] = &RefreshCounter{
-						Name:       zone,
-						SOARefresh: refresh,
-						CurRefresh: refresh,
-						//						RRKeepFunc:  keepfunc,
-						RRParseFunc: parsefunc,
-						Ingest:      zr.Ingest,
-						Upstream:    upstream,
-						Downstreams: downstreams,
-					}
-
-					if updated {
-						if resetSoaSerial {
-							zonedata.SOA.Serial = uint32(time.Now().Unix())
-							log.Printf("RefreshEngine: %s updated from upstream. Resetting serial to unixtime: %d",
-								zone, zonedata.SOA.Serial)
-						}
-					}
-					// Unconditional, and unconditionally unpublished: this is a
-					// source's first transfer, so the names have to be applied
-					// even in the odd case where Refresh() reports no update,
-					// and ParseSourcesNG does the publishing once every source
-					// has loaded.
-					pd.applyUpstreamDelta(zone, zr.Ingest, false)
-					pd.mu.Lock()
-					pd.RpzSources[zone] = zonedata
-					pd.mu.Unlock()
-					// XXX: as parsing is done inline to the zone xfr, we don't need to inform
-					// the caller (I hope). I think we do.
-					zr.Resp <- RpzRefreshResult{Msg: "all ok"}
-				}
-			}
+		case <-pd.rpzIn.wakeup():
+			// xfr has a new version or state of a feed.
+			pd.refreshFeeds()
 
 		case <-pd.publishTimer():
 			// The cadence has run out on names waiting to be published.
@@ -316,52 +116,6 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 			ObservationsCh = pd.TapirObservations // stupid kludge
 			pd.edmResync()
 			pd.reportNotifyStatus()
-			// log.Printf("RefEng: ticker. refCounters: %v", refreshCounters)
-			for zone, rc := range refreshCounters {
-				// log.Printf("RefEng: ticker for %s: curref: %d", zone, v.CurRefresh)
-				rc.CurRefresh--
-				if rc.CurRefresh <= 0 {
-					upstream = rc.Upstream
-					//					if rc.RRKeepFunc == nil {
-					//						panic("RefreshEngine: keepfunc=nil")
-					//					}
-					if rc.RRParseFunc == nil {
-						panic("RefreshEngine: parsefunc=nil")
-					}
-
-					log.Printf("RefreshEngine: will refresh zone %s due to refresh counter", zone)
-					// log.Printf("Len(RpzZones) = %d", len(RpzZones))
-					updated, err := pd.RpzSources[zone].Refresh(upstream)
-					rc.CurRefresh = rc.SOARefresh
-					if err != nil {
-						log.Printf("RefreshEngine: Error from zd.Refresh(%s): %v", zone, err)
-						// A partial transfer must not leak into the next
-						// delta, or names it happened to carry would look like
-						// additions and names it missed like removals.
-						if rc.Ingest != nil {
-							rc.Ingest.Discard()
-						}
-					}
-					if updated {
-						if resetSoaSerial {
-							pd.RpzSources[zone].SOA.Serial = uint32(time.Now().Unix())
-							log.Printf("RefreshEngine: %s updated from upstream. Resetting serial to unixtime: %d",
-								zone, pd.RpzSources[zone].SOA.Serial)
-
-						}
-
-						// Turn the transfer into a delta and publish it.
-						//
-						// This is what was missing (#195): the transfer landed
-						// in pop's lists and nothing ever rebuilt the served
-						// zone, so an upstream feed only affected the output at
-						// startup. Published incrementally rather than by full
-						// rebuild so the IXFR chain survives and downstreams are
-						// not pushed to a full AXFR on every upstream change.
-						pd.applyUpstreamDelta(zone, rc.Ingest, true)
-					}
-				}
-			}
 
 		case <-reaperTicker.C:
 			err := pd.Reaper(false)
@@ -379,19 +133,13 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 			case "BUMP":
 				zone = cmd.Zone
 				if zone != "" {
-					if zd, exist := pd.RpzSources[zone]; exist {
-						log.Printf("RefreshEngine: bumping SOA serial for known zone '%s'",
-							zone)
-						resp.OldSerial = zd.SOA.Serial
-						zd.SOA.Serial = uint32(time.Now().Unix())
-						resp.NewSerial = zd.SOA.Serial
-						// A source zone's serial is not the RPZ's: there is
-						// nothing new for the RPZ's downstreams to fetch, so
-						// they are not NOTIFYed.
-						resp.Msg = fmt.Sprintf("Zone %s: bumped serial from %d to %d",
-							zone, resp.OldSerial, resp.NewSerial)
-						log.Print(resp.Msg)
-						resp.Status = true
+					if f := pd.rpzIn.feed(zone); f != nil {
+						// xfr holds the feed, at its upstream's serial: pop
+						// has no serial of its own for it to bump.
+						resp.Error = true
+						resp.ErrorMsg = fmt.Sprintf("Zone %s is an RPZ feed; its serial is its upstream's and is not bumped",
+							f.zone.ZoneName)
+						log.Print(resp.ErrorMsg)
 					} else {
 						resp.Error = true
 						resp.ErrorMsg = fmt.Sprintf("Request to bump serial for unknown zone '%s'", zone)

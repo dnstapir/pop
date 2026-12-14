@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dnstapir/tapir"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -128,7 +129,7 @@ func TestRpzServedThroughXfr(t *testing.T) {
 // Only the downstreams and services.rpz.allowtransfer may transfer the zone.
 func TestRpzTransferRefusedToOthers(t *testing.T) {
 	pd, _ := newSeamTestPopData(0)
-	out, err := newRpzOut("rpz.zone.", nil, []string{"192.0.2.0/24"}, nil, discardLogger())
+	out, err := newRpzOut("rpz.zone.", nil, []string{"192.0.2.0/24"}, nil, xfr.Timing{}, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +208,7 @@ func TestRpzNotifiesDownstreams(t *testing.T) {
 
 	pd, l := newSeamTestPopData(0)
 	pd.Downstreams = map[string]RpzDownstream{"127.0.0.1": {Address: "127.0.0.1", Port: port}}
-	out, err := newRpzOut("rpz.zone.", pd.Downstreams, nil, nil, discardLogger())
+	out, err := newRpzOut("rpz.zone.", pd.Downstreams, nil, nil, xfr.Timing{}, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}

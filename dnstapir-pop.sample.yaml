@@ -36,8 +36,8 @@ services:
 # Note the SINGULAR "service:" key. These two live here and not under
 # "services:" above; that is a wart, not a typo in this file.
 service:
-   reset_soa_serial:  false                        # reset the RPZ SOA serial at startup
-   maxrefresh:        3600                         # upper bound (seconds) on a source's refresh interval
+   minrefresh:        60                           # lower bound (seconds) on a feed's SOA REFRESH and RETRY
+   maxrefresh:        3600                         # upper bound (seconds) on a feed's SOA REFRESH and RETRY
 
 apiserver:
    active:          true

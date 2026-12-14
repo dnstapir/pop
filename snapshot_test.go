@@ -273,7 +273,7 @@ func newSnapshotTestPopData() *PopData {
 // mustRpzOut is the RPZ rpz.zone. in xfr, which 127.0.0.1 may transfer: with
 // nobody allowed to, xfr keeps no IXFR history.
 func mustRpzOut(serials xfr.SerialStore) *rpzOut {
-	out, err := newRpzOut("rpz.zone.", nil, []string{"127.0.0.1/32"}, serials, discardLogger())
+	out, err := newRpzOut("rpz.zone.", nil, []string{"127.0.0.1/32"}, serials, xfr.Timing{}, discardLogger())
 	if err != nil {
 		panic(err)
 	}

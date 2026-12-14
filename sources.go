@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dnstapir/tapir"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 	"github.com/smhanov/dawg"
 	"github.com/spf13/viper"
@@ -36,7 +37,6 @@ func NewPopData(conf *Config, lg *log.Logger) (*PopData, error) {
 		Lists:             map[string]map[string]*tapir.WBGlist{},
 		Logger:            lg,
 		MqttLogger:        conf.Loggers.Mqtt,
-		RpzRefreshCh:      make(chan RpzRefresh, 10),
 		RpzCommandCh:      make(chan RpzCmdData, 10),
 		ComponentStatusCh: conf.Internal.ComponentStatusCh,
 		Rpz:               rpzdata,
@@ -60,8 +60,6 @@ func NewPopData(conf *Config, lg *log.Logger) (*PopData, error) {
 	if err := pd.loadCachedSerial(); err != nil {
 		POPExiter("NewPopData: %v", err)
 	}
-
-	pd.RpzSources = map[string]*tapir.ZoneData{}
 
 	// Without it pop has no output; not worth running.
 	if err := pd.BootstrapRpzOutput(); err != nil {
@@ -359,69 +357,61 @@ func (pd *PopData) ParseLocalFile(sourceid string, s *tapir.WBGlist) error {
 	return nil
 }
 
+// ParseRpzFeed has xfr pull the RPZ source s, and waits for its first round,
+// at most feedLoadWait. A feed that fails it is not given up: xfr keeps asking,
+// and the names it brings in are published when it loads.
 func (pd *PopData) ParseRpzFeed(sourceid string, s *tapir.WBGlist) error {
-	//	zone := viper.GetString(fmt.Sprintf("sources.%s.zone", sourceid)) // XXX: not the way to do it
-	//	if zone == "" {
-	//		return fmt.Errorf("Unable to load RPZ source %s, upstream zone not specified.",
-	//			sourceid)
-	//	}
-	//	pd.Logger.Printf("ParseRpzFeed: zone: %s params[zone]: %s", zone, s.Zone)
-
 	upstream := viper.GetString(fmt.Sprintf("sources.%s.upstream", sourceid))
 	if upstream == "" {
 		return fmt.Errorf("unable to load RPZ source %s, upstream address not specified", sourceid)
 	}
+	if pd.rpzIn == nil {
+		return fmt.Errorf("unable to load RPZ source %s: no xfr side to pull it with", sourceid)
+	}
 
 	s.Names = map[string]tapir.TapirName{} // must initialize
 	s.Format = "map"
-	//	s.RpzZoneName = dns.Fqdn(zone)
-	//	s.RpzUpstream = upstream
-	pd.Logger.Printf("---> SetupRPZFeed: about to transfer zone %s from %s", s.RpzZoneName, s.RpzUpstream)
 
-	// The ingest travels with the refresh request: the engine needs it to turn
-	// each later transfer into a delta (#197), not just to parse RRs.
-	ingest := pd.newRpzFeedIngest(s)
-
-	var reRpt = make(chan RpzRefreshResult, 1)
-	pd.RpzRefreshCh <- RpzRefresh{
-		Name:        s.RpzZoneName,
-		Upstream:    s.RpzUpstream,
-		RRParseFunc: ingest.ParseFunc(),
-		Ingest:      ingest,
-		ZoneType:    tapir.RpzZone,
-		Resp:        reRpt,
-	}
-
-	<-reRpt
-
+	// In the lists from the start, holding no names until the feed loads:
+	// what xfr brings in, now or later, goes where the decisions see it.
 	pd.mu.Lock()
 	pd.Lists[s.Type][s.Name] = s
 	pd.mu.Unlock()
-	pd.Logger.Printf("ParseRpzFeed: parsing RPZ %s complete", s.RpzZoneName)
 
+	f, err := pd.rpzIn.add(s, s.RpzUpstream, pd.newRpzFeedIngest(s))
+	if err != nil {
+		return fmt.Errorf("unable to load RPZ source %s: %w", sourceid, err)
+	}
+	pd.Logger.Printf("ParseRpzFeed: xfr pulls zone %s from %s", f.zone.ZoneName, s.RpzUpstream)
+
+	select {
+	case <-f.loaded:
+	case <-time.After(feedLoadWait):
+	}
+	if st := f.zone.Status(); st.State == xfr.ZoneUnloaded {
+		pd.Logger.Printf("ParseRpzFeed: RPZ %s is not loaded (%v); xfr keeps trying", f.zone.ZoneName, st.Err)
+	} else {
+		pd.Logger.Printf("ParseRpzFeed: RPZ %s loaded at serial %d", f.zone.ZoneName, st.Serial)
+	}
 	return nil
 }
 
-// stage records one name from the transfer currently being parsed.
+// stage records one name of the version being staged.
 func (ing *rpzFeedIngest) stage(name string, tn tapir.TapirName) {
 	ing.mu.Lock()
 	defer ing.mu.Unlock()
 	ing.names[name] = tn
 }
 
-// rpzFeedIngest stages one zone transfer's worth of an RPZ source.
+// rpzFeedIngest turns a version of an RPZ source into a delta against what the
+// source's list holds.
 //
-// The parse function used to write straight into s.Names, which only ever
-// grows: a name dropped upstream stayed in pop's list forever (#197). It now
-// accumulates here instead, and Commit turns the accumulated set into a DELTA
-// against what the source already held.
+// Each version xfr holds of the feed is staged whole, and Commit diffs it
+// against the list: what the version has and the list lacks is added, what the
+// list has and the version lacks is removed. The list used to only ever grow:
+// a name dropped upstream stayed in pop's list forever (#197).
 //
-// A delta rather than a wholesale replacement, deliberately. Inbound IXFR will
-// deliver adds and deletes directly off the wire, and that delta can be applied
-// by the same Commit path without materialising the whole zone. Replacing
-// s.Names outright would work for AXFR and would have to be rewritten for IXFR.
-//
-// LIMITATION: the parse function also spills misplaced rules into the shared
+// LIMITATION: the staging also spills misplaced rules into the shared
 // doubt_catchall / allow_catchall buckets -- an allowlist rule in a denylist
 // feed, and so on. Those buckets are shared by every source and carry no record
 // of which source contributed what, so a per-source diff cannot be applied to
@@ -433,30 +423,17 @@ type rpzFeedIngest struct {
 	src *tapir.WBGlist
 
 	mu    sync.Mutex
-	names map[string]tapir.TapirName // what THIS transfer carried
+	names map[string]tapir.TapirName // what the version being staged holds
 }
 
 func (pd *PopData) newRpzFeedIngest(s *tapir.WBGlist) *rpzFeedIngest {
 	return &rpzFeedIngest{pd: pd, src: s, names: map[string]tapir.TapirName{}}
 }
 
-// Discard throws away a partial transfer, so a failed one cannot leak entries
-// into the next transfer's delta.
-func (ing *rpzFeedIngest) Discard() {
-	ing.mu.Lock()
-	defer ing.mu.Unlock()
-	ing.names = map[string]tapir.TapirName{}
-}
-
-// Commit diffs what the transfer carried against what the source held, applies
-// the difference to the source, and returns it.
-//
-// The staging map is cleared here rather than at the start of a transfer. That
-// is what makes "no transfer happened" indistinguishable from "an empty
-// transfer": if the upstream serial did not move, the parse function was never
-// called, the staging map is still empty, and the caller does not call Commit
-// at all. Resetting at transfer start would need the parse function to
-// recognise transfer boundaries from the RR stream, which is guesswork.
+// Commit diffs what was staged against what the source held, applies the
+// difference to the source, and returns it. The staging is cleared, so nothing
+// staged commits as the removal of every name: that is how a feed past EXPIRE
+// leaves the list.
 func (ing *rpzFeedIngest) Commit() (added, removed []tapir.Domain) {
 	ing.mu.Lock()
 	fresh := ing.names
@@ -483,83 +460,67 @@ func (ing *rpzFeedIngest) Commit() (added, removed []tapir.Domain) {
 	return added, removed
 }
 
-// ParseFunc is what the transfer machinery calls for each RR.
-//
-// It parses the CNAME (in the shape of a dns.RR) found in the RPZ and sorts the data into the
-// appropriate list in PopData. Note that there are two special cases:
+// stageRule stages the rule for name, whose CNAME target is the RPZ action, and
+// sorts it into the appropriate list. Note that there are two special cases:
 //  1. If a "allowlist" RPZ source has a rule with an action other than "rpz-passthru." then that rule doesn't
 //     really belong in a "allowlist" source. So we take that rule an put it in the doubt_catchall bucket instead.
 //  2. If a "{doubt|deny}list" RPZ source has a rule with an "rpz-passthru." (i.e. allowlist) action then that
 //     rule doesn't really belong in a "{doubt|deny}list" source. So we take that rule an put it in the
 //     allow_catchall bucket instead.
-func (ing *rpzFeedIngest) ParseFunc() func(*dns.RR, *tapir.ZoneData) bool {
+func (ing *rpzFeedIngest) stageRule(name, target string) {
 	pd := ing.pd
 	s := ing.src
-	return func(rr *dns.RR, zd *tapir.ZoneData) bool {
-		var action tapir.Action
-		name := strings.TrimSuffix((*rr).Header().Name, zd.ZoneName)
-		switch (*rr).Header().Rrtype {
-		case dns.TypeSOA, dns.TypeNS:
-			if tapir.GlobalCF.Debug {
-				pd.Logger.Printf("ParseFunc: RPZ %s: looking at %s", zd.ZoneName,
-					dns.TypeToString[(*rr).Header().Rrtype])
-			}
-			return true
-		case dns.TypeCNAME:
-			switch (*rr).(*dns.CNAME).Target {
-			case ".":
-				action = tapir.NXDOMAIN
-			case "*.":
-				action = tapir.NODATA
-			case "rpz-drop.":
-				action = tapir.DROP
-			case "rpz-passthru.":
-				action = tapir.ALLOWLIST
-			default:
-				pd.Logger.Printf("UNKNOWN RPZ action: \"%s\" (src: %s)", (*rr).(*dns.CNAME).Target, s.Name)
-				action = tapir.UnknownAction
-			}
-			if tapir.GlobalCF.Debug {
-				pd.Logger.Printf("ParseFunc: zone %s: name %s action: %v", zd.ZoneName,
-					name, action)
-			}
-			switch s.Type {
-			case "allowlist":
-				if action == tapir.ALLOWLIST {
-					ing.stage(name, tapir.TapirName{Name: name}) // drop all other actions
-				} else {
-					pd.Logger.Printf("Warning: allowlist RPZ source %s has denylisted name: %s",
-						s.RpzZoneName, name)
-					pd.mu.Lock()
-					pd.Lists["doubtlist"]["doubt_catchall"].Names[name] =
-						tapir.TapirName{
-							Name:   name,
-							Action: action,
-						} // drop all other actions
-					pd.mu.Unlock()
-				}
-			case "denylist":
-				if action != tapir.ALLOWLIST {
-					ing.stage(name, tapir.TapirName{Name: name, Action: action})
-				} else {
-					pd.Logger.Printf("Warning: denylist RPZ source %s has allowlisted name: %s",
-						s.RpzZoneName, name)
-					pd.mu.Lock()
-					pd.Lists["allowlist"]["allow_catchall"].Names[name] = tapir.TapirName{Name: name}
-					pd.mu.Unlock()
-				}
-			case "doubtlist":
-				if action != tapir.ALLOWLIST {
-					ing.stage(name, tapir.TapirName{Name: name, Action: action})
-				} else {
-					pd.Logger.Printf("Warning: doubtlist RPZ source %s has allowlisted name: %s",
-						s.RpzZoneName, name)
-					pd.mu.Lock()
-					pd.Lists["allowlist"]["allow_catchall"].Names[name] = tapir.TapirName{Name: name}
-					pd.mu.Unlock()
-				}
-			}
+	var action tapir.Action
+	switch strings.ToLower(target) {
+	case ".":
+		action = tapir.NXDOMAIN
+	case "*.":
+		action = tapir.NODATA
+	case "rpz-drop.":
+		action = tapir.DROP
+	case "rpz-passthru.":
+		action = tapir.ALLOWLIST
+	default:
+		pd.Logger.Printf("UNKNOWN RPZ action: \"%s\" (src: %s)", target, s.Name)
+		action = tapir.UnknownAction
+	}
+	if tapir.GlobalCF.Debug {
+		pd.Logger.Printf("stageRule: zone %s: name %s action: %v", s.RpzZoneName, name, action)
+	}
+	switch s.Type {
+	case "allowlist":
+		if action == tapir.ALLOWLIST {
+			ing.stage(name, tapir.TapirName{Name: name}) // drop all other actions
+		} else {
+			pd.Logger.Printf("Warning: allowlist RPZ source %s has denylisted name: %s",
+				s.RpzZoneName, name)
+			pd.mu.Lock()
+			pd.Lists["doubtlist"]["doubt_catchall"].Names[name] =
+				tapir.TapirName{
+					Name:   name,
+					Action: action,
+				} // drop all other actions
+			pd.mu.Unlock()
 		}
-		return true
+	case "denylist":
+		if action != tapir.ALLOWLIST {
+			ing.stage(name, tapir.TapirName{Name: name, Action: action})
+		} else {
+			pd.Logger.Printf("Warning: denylist RPZ source %s has allowlisted name: %s",
+				s.RpzZoneName, name)
+			pd.mu.Lock()
+			pd.Lists["allowlist"]["allow_catchall"].Names[name] = tapir.TapirName{Name: name}
+			pd.mu.Unlock()
+		}
+	case "doubtlist":
+		if action != tapir.ALLOWLIST {
+			ing.stage(name, tapir.TapirName{Name: name, Action: action})
+		} else {
+			pd.Logger.Printf("Warning: doubtlist RPZ source %s has allowlisted name: %s",
+				s.RpzZoneName, name)
+			pd.mu.Lock()
+			pd.Lists["allowlist"]["allow_catchall"].Names[name] = tapir.TapirName{Name: name}
+			pd.mu.Unlock()
+		}
 	}
 }

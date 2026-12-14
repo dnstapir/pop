@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -31,7 +32,8 @@ import (
 // (rpz.go) and hands xfr each new version; xfr keeps the IXFR history, answers
 // SOA, AXFR and IXFR for the zone, saves each serial before it is served, and
 // NOTIFYs the downstreams, resending until they answer. Nothing in pop serves
-// a transfer itself any more.
+// a transfer itself any more. The feeds come in through the same xfr.Server
+// (rpzin.go).
 
 // maxIxfrDeltas bounds the IXFR history in versions. A downstream further
 // behind is sent the whole zone.
@@ -39,9 +41,10 @@ const maxIxfrDeltas = 1000
 
 // rpzOut is the RPZ's xfr side.
 type rpzOut struct {
-	server *xfr.Server
+	server *xfr.Server // pulls the feeds too
 	zone   *xfr.Served
-	// handler is xfr's, for the queries at the RPZ apex. tsig goes on every
+	// handler is xfr's, for the queries at the apex of the RPZ and of the
+	// feeds, and for every NOTIFY. tsig goes on every
 	// dns.Server that hands it requests: miekg reports a signed request on a
 	// server without a TsigProvider as verified.
 	handler dns.Handler
@@ -52,9 +55,10 @@ type rpzOut struct {
 
 // newRpzOut sets up the RPZ in xfr: whom to NOTIFY, and who may transfer it.
 // That is each downstream, by its address, and the ip-specs of allow (CIDR,
-// range or mask), all unsigned. Anyone else is refused a transfer.
+// range or mask), all unsigned. Anyone else is refused a transfer. timing is
+// how often the feeds are refreshed.
 func newRpzOut(zone string, downstreams map[string]RpzDownstream, allow []string,
-	serials xfr.SerialStore, lg *log.Logger) (*rpzOut, error) {
+	serials xfr.SerialStore, timing xfr.Timing, lg *log.Logger) (*rpzOut, error) {
 	conf := xfr.ZoneConfig{Name: zone, IxfrLimits: xfr.IxfrLimits{Deltas: maxIxfrDeltas}}
 	for _, key := range slices.Sorted(maps.Keys(downstreams)) {
 		d := downstreams[key]
@@ -71,7 +75,7 @@ func newRpzOut(zone string, downstreams map[string]RpzDownstream, allow []string
 	for _, spec := range allow {
 		conf.Downstreams = append(conf.Downstreams, xfr.AclEntry{Prefix: spec, Key: xfr.NOKEY})
 	}
-	server := xfr.NewServer(xfr.ServerConfig{Serials: serials, Logger: lg})
+	server := xfr.NewServer(xfr.ServerConfig{Serials: serials, Timing: timing, Logger: lg})
 	z, err := server.AddZone(conf)
 	if err != nil {
 		return nil, err
@@ -134,12 +138,17 @@ ns2.${ZONE}	IN	AAAA	::1`
 	if file := viper.GetString("services.rpz.serialcache"); file != "" {
 		serials = serialCache{file: filepath.Clean(file)}
 	}
+	timing, err := feedTiming()
+	if err != nil {
+		return fmt.Errorf("BootstrapRpzOutput: %w", err)
+	}
 	out, err := newRpzOut(rpzzone, pd.Downstreams, viper.GetStringSlice("services.rpz.allowtransfer"),
-		serials, pd.Logger)
+		serials, timing, pd.Logger)
 	if err != nil {
 		return fmt.Errorf("BootstrapRpzOutput: %w", err)
 	}
 	pd.rpzOut = out
+	pd.rpzIn = newRpzFeeds(out.server)
 
 	// Pop's snapshot is what it has decided, the base of the next delta. It
 	// carries the SOA and NS that xfr gets with the first version. Runs at
@@ -154,6 +163,16 @@ ns2.${ZONE}	IN	AAAA	::1`
 		Data:     map[string]*tapir.RpzName{},
 	})
 	return nil
+}
+
+// feedTiming is the bounds on a feed's SOA REFRESH and RETRY, in seconds:
+// service.minrefresh and service.maxrefresh. 0 is xfr's default, 60 s and 8 h.
+func feedTiming() (xfr.Timing, error) {
+	least, most := viper.GetInt("service.minrefresh"), viper.GetInt("service.maxrefresh")
+	if least < 0 || most < 0 || least > math.MaxUint32 || most > math.MaxUint32 {
+		return xfr.Timing{}, fmt.Errorf("service.minrefresh %d and service.maxrefresh %d: seconds, 0 or more", least, most)
+	}
+	return xfr.Timing{MinRefresh: uint32(least), MaxRefresh: uint32(most)}, nil
 }
 
 // RunRpzOutput sends the RPZ's NOTIFYs until ctx ends.

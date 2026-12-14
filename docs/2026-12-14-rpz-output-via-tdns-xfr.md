@@ -89,7 +89,8 @@ in a tagged release yet.
   a change to tdns.
 - **Pop's inbound side**, the feeds pulled over AXFR/IXFR with their NOTIFYs
   and SOA polls, is still its own. xfr's secondary zones could take it over,
-  but then xfr would take the feeds' NOTIFYs too.
+  but then xfr would take the feeds' NOTIFYs too. *Taken up in the feeds
+  spike stacked on this one: `docs/2026-12-14-rpz-feeds-via-tdns-xfr.md`.*
 - **TSIG and XoT for transfers and NOTIFY** are not configurable yet. xfr has
   both.
 - **Queries for owner names** are still answered by pop from its snapshot.
