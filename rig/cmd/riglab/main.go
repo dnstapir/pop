@@ -64,7 +64,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("starting the upstream feed: %v", err)
 	}
-	for _, n := range strings.Split(*seed, ",") {
+	for n := range strings.SplitSeq(*seed, ",") {
 		if n = strings.TrimSpace(n); n != "" {
 			feed.Set(dns.Fqdn(n), rig.NXDOMAIN)
 		}

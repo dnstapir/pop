@@ -11,11 +11,10 @@ import (
 	"os"
 	"os/signal"
 
-	"sync"
 	"syscall"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	flag "github.com/spf13/pflag"
 	"github.com/spf13/viper"
 
@@ -27,7 +26,7 @@ var name = "BAD-BUILD"
 var version = "BAD-BUILD"
 var commit = "BAD-BUILD"
 
-var POPExiter = func(args ...interface{}) {
+var POPExiter = func(args ...any) {
 	log.Printf("POPExiter: [placeholderfunction w/o real cleanup]")
 	log.Printf("POPExiter: Exit message: %s", fmt.Sprintf(args[0].(string), args[1:]...))
 	os.Exit(1)
@@ -145,12 +144,14 @@ func applyToGlobalViper(src *viper.Viper) error {
 
 func mainloop(conf *Config, configfile *string, pd *PopData) {
 	log.Println("mainloop: enter")
+
 	exit := make(chan os.Signal, 1)
 	signal.Notify(exit, syscall.SIGINT, syscall.SIGTERM)
+
 	hupper := make(chan os.Signal, 1)
 	signal.Notify(hupper, syscall.SIGHUP)
 
-	POPExiter = func(args ...interface{}) {
+	POPExiter = func(args ...any) {
 		var msg string
 		log.Printf("POPExiter: will try to clean up.")
 
@@ -176,56 +177,48 @@ func mainloop(conf *Config, configfile *string, pd *PopData) {
 		os.Exit(1)
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-
-	go func() {
-		for {
-			// log.Println("mainloop: signal dispatcher")
-			select {
-			case <-exit:
-				log.Println("mainloop: Exit signal received. Cleaning up.")
-				err := pd.SaveRpzSerial()
-				if err != nil {
-					log.Printf("Error saving RPZ serial: %v", err)
-				}
-				// do whatever we need to do to wrap up nicely
-				wg.Done()
-				// Stop dispatching: we are shutting down. Returning here also
-				// guarantees wg.Done() is called exactly once even if another
-				// shutdown signal (e.g. APIStopCh) arrives concurrently —
-				// otherwise the loop would Done() again and panic the
-				// WaitGroup with a negative counter. (#159)
-				return
-			case <-hupper:
-				// SIGHUP: reload the full config (primary + sources + outputs +
-				// policy), but NEVER let a bad config take down a running daemon
-				// (#155). On failure the running config is left unchanged.
-				if err := reloadConfig(*configfile); err != nil {
-					log.Printf("mainloop: SIGHUP: config reload failed (%v); keeping running config unchanged", err)
-					continue
-				}
-				// NOTE: this reloads VIPER config only. Runtime state derived
-				// from config at startup (parsed sources/outputs, pd.Policy,
-				// logging, Gconfig) is NOT re-applied here, so new sources or
-				// policy do not take effect until restart (tracked separately).
-				// Knobs read from viper at request time do pick up the new
-				// values. We therefore do not claim a zone refresh: the old
-				// RpzRefresh{Name: ""} was a no-op (the engine ignores an empty
-				// zone name).
-				log.Println("mainloop: SIGHUP: viper config reloaded. Note: new sources/policy require a restart to take effect.")
-			case <-conf.Internal.APIStopCh:
-				log.Printf("mainloop: API instruction to stop\n")
-				err := pd.SaveRpzSerial()
-				if err != nil {
-					log.Printf("Error saving RPZ serial: %v", err)
-				}
-				wg.Done()
-				return // see #159 note in the exit case
+loop:
+	for {
+		// log.Println("mainloop: signal dispatcher")
+		select {
+		case <-exit:
+			log.Println("mainloop: Exit signal received. Cleaning up.")
+			err := pd.SaveRpzSerial()
+			if err != nil {
+				log.Printf("Error saving RPZ serial: %v", err)
 			}
+			// Stop dispatching: we are shutting down. Returning here also
+			// guarantees wg.Done() is called exactly once even if another
+			// shutdown signal (e.g. APIStopCh) arrives concurrently —
+			// otherwise the loop would Done() again and panic the
+			// WaitGroup with a negative counter. (#159)
+			break loop
+		case <-hupper:
+			// SIGHUP: reload the full config (primary + sources + outputs +
+			// policy), but NEVER let a bad config take down a running daemon
+			// (#155). On failure the running config is left unchanged.
+			if err := reloadConfig(*configfile); err != nil {
+				log.Printf("mainloop: SIGHUP: config reload failed (%v); keeping running config unchanged", err)
+				continue loop
+			}
+			// NOTE: this reloads VIPER config only. Runtime state derived
+			// from config at startup (parsed sources/outputs, pd.Policy,
+			// logging, Gconfig) is NOT re-applied here, so new sources or
+			// policy do not take effect until restart (tracked separately).
+			// Knobs read from viper at request time do pick up the new
+			// values. We therefore do not claim a zone refresh: the old
+			// RpzRefresh{Name: ""} was a no-op (the engine ignores an empty
+			// zone name).
+			log.Println("mainloop: SIGHUP: viper config reloaded. Note: new sources/policy require a restart to take effect.")
+		case <-conf.Internal.APIStopCh:
+			log.Printf("mainloop: API instruction to stop\n")
+			err := pd.SaveRpzSerial()
+			if err != nil {
+				log.Printf("Error saving RPZ serial: %v", err)
+			}
+			break loop
 		}
-	}()
-	wg.Wait()
+	}
 
 	log.Println("mainloop: leaving signal dispatcher")
 }

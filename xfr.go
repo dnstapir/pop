@@ -95,15 +95,13 @@ func (pd *PopData) rpzAxfrOutFrom(w dns.ResponseWriter, r *dns.Msg, snap *ZoneSn
 	outbound_xfr := make(chan *dns.Envelope)
 	tr := new(dns.Transfer)
 	var wg sync.WaitGroup
-	wg.Add(1)
 
-	go func() {
+	wg.Go(func() {
 		err := tr.Out(w, r, outbound_xfr)
 		if err != nil {
 			pd.Logger.Printf("Error from transfer.Out(): %v", err)
 		}
-		wg.Done()
-	}()
+	})
 
 	count := 0
 
@@ -247,9 +245,8 @@ func (pd *PopData) rpzIxfrOutFrom(w dns.ResponseWriter, r *dns.Msg, snap *ZoneSn
 	outbound_xfr := make(chan *dns.Envelope)
 	tr := new(dns.Transfer)
 	var wg sync.WaitGroup
-	wg.Add(1)
 
-	go func() {
+	wg.Go(func() {
 		err := tr.Out(w, r, outbound_xfr)
 		if err != nil {
 			pd.Logger.Printf("Error from transfer.Out(): %v", err)
@@ -260,8 +257,7 @@ func (pd *PopData) rpzIxfrOutFrom(w dns.ResponseWriter, r *dns.Msg, snap *ZoneSn
 				TimeStamp: time.Now(),
 			}
 		}
-		wg.Done()
-	}()
+	})
 
 	// All SOAs derive from the snapshot's single authoritative SOA — there is
 	// no longer a separate ZoneData.SOA to drift from the served serial.

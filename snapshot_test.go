@@ -122,7 +122,7 @@ func TestDownstreamTracker(t *testing.T) {
 
 	// Concurrent record() + lowest() — meaningful under -race.
 	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		wg.Add(2)
 		go func(n int) { defer wg.Done(); tr.record("10.0.0.1", uint32(n)) }(i)
 		go func() { defer wg.Done(); _, _ = tr.lowest() }()
@@ -178,10 +178,8 @@ func TestConcurrentServeAndUpdate(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Readers: continuously Load() and iterate the immutable Data map.
-	for i := 0; i < readers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range readers {
+		wg.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -195,12 +193,12 @@ func TestConcurrentServeAndUpdate(t *testing.T) {
 					_ = n
 				}
 			}
-		}()
+		})
 	}
 
 	// Engine: publish a fresh snapshot each round (fresh map, never mutated
 	// after Store).
-	for r := 0; r < rounds; r++ {
+	for r := range rounds {
 		data := make(map[string]*tapir.RpzName, r)
 		for j := 0; j <= r%20; j++ {
 			name := dns.Fqdn("n"+strconv.Itoa(j)+".example") + "rpz.zone."
@@ -314,10 +312,8 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 	const rounds = 150
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < readers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range readers {
+		wg.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -330,14 +326,14 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	// "Engine" goroutine: add then remove a name each round via the real
 	// GenerateRpzIxfr publish path. (decide() with NumSources:1 makes a single
 	// doubtlist hit NXDOMAIN, so adds produce output.)
 	feed := pd.Lists["doubtlist"]["feed"]
-	for r := 0; r < rounds; r++ {
+	for r := range rounds {
 		name := dns.Fqdn("n" + strconv.Itoa(r%32) + ".example")
 		feed.Names[name] = tapir.TapirName{Name: name}
 		if _, err := pd.GenerateRpzIxfr(&tapir.TapirMsg{Added: []tapir.Domain{{Name: name}}}); err != nil {
