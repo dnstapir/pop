@@ -406,10 +406,12 @@ func (ing *rpzFeedIngest) stage(name string, tn tapir.TapirName) {
 // rpzFeedIngest turns a version of an RPZ source into a delta against what the
 // source's list holds.
 //
-// Each version xfr holds of the feed is staged whole, and Commit diffs it
-// against the list: what the version has and the list lacks is added, what the
-// list has and the version lacks is removed. The list used to only ever grow:
-// a name dropped upstream stayed in pop's list forever (#197).
+// A version xfr holds of the feed is staged whole, and Commit diffs it against
+// the list: what the version has and the list lacks is added, a name whose
+// action differs is changed, and what the list has and the version lacks is
+// removed. The list used to only ever grow: a name dropped upstream stayed in
+// pop's list forever (#197). After an IXFR only the names the delta changed
+// are staged, and CommitNames applies those.
 //
 // LIMITATION: the staging also spills misplaced rules into the shared
 // doubt_catchall / allow_catchall buckets -- an allowlist rule in a denylist
@@ -431,20 +433,18 @@ func (pd *PopData) newRpzFeedIngest(s *tapir.WBGlist) *rpzFeedIngest {
 }
 
 // Commit diffs what was staged against what the source held, applies the
-// difference to the source, and returns it. The staging is cleared, so nothing
-// staged commits as the removal of every name: that is how a feed past EXPIRE
-// leaves the list.
+// difference to the source, and returns it: added holds the names added and
+// those whose action changed. The staging is cleared, so nothing staged
+// commits as the removal of every name: that is how a feed past EXPIRE leaves
+// the list.
 func (ing *rpzFeedIngest) Commit() (added, removed []tapir.Domain) {
-	ing.mu.Lock()
-	fresh := ing.names
-	ing.names = map[string]tapir.TapirName{}
-	ing.mu.Unlock()
+	fresh := ing.take()
 
 	ing.pd.mu.Lock()
 	defer ing.pd.mu.Unlock()
 
 	for name, tn := range fresh {
-		if _, had := ing.src.Names[name]; !had {
+		if old, had := ing.src.Names[name]; !had || old.Action != tn.Action {
 			added = append(added, tapir.Domain{Name: name})
 		}
 		ing.src.Names[name] = tn
@@ -458,6 +458,41 @@ func (ing *rpzFeedIngest) Commit() (added, removed []tapir.Domain) {
 		delete(ing.src.Names, d.Name)
 	}
 	return added, removed
+}
+
+// CommitNames is Commit for a version staged at names only: each of them is
+// set to what was staged for it, or removed when nothing was, and the rest of
+// the list stands.
+func (ing *rpzFeedIngest) CommitNames(names []string) (added, removed []tapir.Domain) {
+	fresh := ing.take()
+
+	ing.pd.mu.Lock()
+	defer ing.pd.mu.Unlock()
+
+	for _, name := range names {
+		tn, staged := fresh[name]
+		old, had := ing.src.Names[name]
+		switch {
+		case staged:
+			if !had || old.Action != tn.Action {
+				added = append(added, tapir.Domain{Name: name})
+			}
+			ing.src.Names[name] = tn
+		case had:
+			removed = append(removed, tapir.Domain{Name: name})
+			delete(ing.src.Names, name)
+		}
+	}
+	return added, removed
+}
+
+// take is what was staged, and clears the staging.
+func (ing *rpzFeedIngest) take() map[string]tapir.TapirName {
+	ing.mu.Lock()
+	defer ing.mu.Unlock()
+	fresh := ing.names
+	ing.names = map[string]tapir.TapirName{}
+	return fresh
 }
 
 // stageRule stages the rule for name, whose CNAME target is the RPZ action, and

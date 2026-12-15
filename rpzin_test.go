@@ -149,10 +149,10 @@ func TestFeedFlowsIntoTheRpz(t *testing.T) {
 	}
 }
 
-// Every NOTIFY reaching pop goes to xfr: one for a feed, from its upstream,
-// has the feed refreshed at once; one for a zone pop does not pull is refused.
-// Queries at a feed's apex are xfr's too, and pop answers none for the names
-// in a feed.
+// A NOTIFY for a feed, from its upstream, is xfr's and has the feed refreshed
+// at once; one for a zone pop does not pull is refused. The SOA at a feed's
+// apex is xfr's too, and xfr hands pop the queries for the names in a feed,
+// which pop answers from xfr's version of it.
 func TestFeedNotifyThroughPopsHandler(t *testing.T) {
 	pd := newFeedTestPopData(t, 600) // no polling to speak of
 	feed := mustFeed(t, "deny.feed.test.")
@@ -181,10 +181,121 @@ func TestFeedNotifyThroughPopsHandler(t *testing.T) {
 	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || r.Answer[0].(*dns.SOA).Serial != serial {
 		t.Fatalf("SOA of the feed: %s %v, want serial %d", dns.RcodeToString[r.Rcode], r.Answer, serial)
 	}
+	for _, qtype := range []uint16{dns.TypeCNAME, dns.TypeA} {
+		q = new(dns.Msg)
+		q.SetQuestion("a.example."+feed.Zone(), qtype)
+		r = exchange(t, addr, q)
+		if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || r.Answer[0].(*dns.CNAME).Target != "." {
+			t.Fatalf("%s for a rule in the feed: %s %v, want its CNAME to .", dns.TypeToString[qtype],
+				dns.RcodeToString[r.Rcode], r.Answer)
+		}
+	}
 	q = new(dns.Msg)
-	q.SetQuestion("a.example."+feed.Zone(), dns.TypeCNAME)
+	q.SetQuestion("nope.example."+feed.Zone(), dns.TypeCNAME)
+	if r := exchange(t, addr, q); r.Rcode != dns.RcodeNameError || len(r.Ns) != 1 {
+		t.Fatalf("a name the feed has no rule for: %s %v, want NXDOMAIN with the SOA",
+			dns.RcodeToString[r.Rcode], r.Ns)
+	}
+	q = new(dns.Msg)
+	q.SetQuestion("a.example.other.zone.", dns.TypeCNAME)
 	if r := exchange(t, addr, q); r.Rcode != dns.RcodeRefused {
-		t.Fatalf("a name in the feed: %s, want REFUSED", dns.RcodeToString[r.Rcode])
+		t.Fatalf("a name in no zone pop has: %s, want REFUSED", dns.RcodeToString[r.Rcode])
+	}
+}
+
+// ixfrUpstream is an xfr primary for zone on 127.0.0.1, which serves IXFR
+// (the rig's feed serves only AXFR): its SOA REFRESH is 1 s, and it holds a
+// rule for each name in rules, NXDOMAIN. It returns the zone and the address,
+// UDP and TCP on the same port.
+func ixfrUpstream(t *testing.T, zone string, rules ...string) (*xfr.Served, string) {
+	t.Helper()
+	server := xfr.NewServer(xfr.ServerConfig{Logger: discardLogger()})
+	z, err := server.AddZone(xfr.ZoneConfig{Name: zone, IxfrLimits: xfr.IxfrLimits{Deltas: 10},
+		Downstreams: []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: xfr.NOKEY}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	soa := mustSOA(zone, 1)
+	soa.Refresh, soa.Retry = 1, 1
+	records := []dns.RR{&soa, &dns.NS{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeNS, Class: dns.ClassINET,
+		Ttl: 3600}, Ns: "ns." + zone}}
+	for _, name := range rules {
+		records = append(records, feedRule(name+zone, "."))
+	}
+	if _, err := z.Publish(records); err != nil {
+		t.Fatal(err)
+	}
+	var l net.Listener
+	var pc net.PacketConn
+	for range 10 {
+		if l, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+		if pc, err = net.ListenPacket("udp", l.Addr().String()); err == nil {
+			break
+		}
+		l.Close()
+	}
+	if err != nil {
+		t.Fatalf("no udp and tcp port to match: %v", err)
+	}
+	for _, srv := range []*dns.Server{{Listener: l}, {PacketConn: pc}} {
+		server.Install(srv)
+		started := make(chan struct{})
+		srv.NotifyStartedFunc = func() { close(started) }
+		go func() { _ = srv.ActivateAndServe() }()
+		<-started
+		t.Cleanup(func() { _ = srv.Shutdown() })
+	}
+	return z, l.Addr().String()
+}
+
+func feedRule(owner, target string) *dns.CNAME {
+	return &dns.CNAME{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 3600},
+		Target: target}
+}
+
+// After an IXFR pop reads only the owners the delta changed: a rule removed, a
+// rule added, and an action changed reach the list and the RPZ, and a name the
+// delta did not change is left as the list holds it. The whole version would
+// have taken out sentinel.example., which the feed never held.
+func TestFeedIxfrReadsOnlyChangedOwners(t *testing.T) {
+	const zone = "ixfr.feed.test."
+	pd := newFeedTestPopData(t, 1)
+	upstream, addr := ixfrUpstream(t, zone, "a.example.", "b.example.", "keep.example.")
+	src := feedSource(t, "ixfrfeed", "denylist", zone, addr)
+	startFeed(t, pd, src, 10*time.Second)
+	pump(t, pd, 5*time.Second, "a.example. in the RPZ", func() bool { return rpzHas(pd, "a.example.") })
+
+	pd.mu.Lock()
+	src.Names["sentinel.example."] = tapir.TapirName{Name: "sentinel.example.", Action: tapir.NXDOMAIN}
+	pd.mu.Unlock()
+
+	var ch xfr.Changes
+	ch.DeleteName("a.example." + zone)
+	ch.DeleteRRset("b.example."+zone, dns.TypeCNAME)
+	ch.AddRR(feedRule("b.example."+zone, "rpz-drop."))
+	ch.AddRR(feedRule("c.example."+zone, "."))
+	if _, err := upstream.PublishDelta(ch); err != nil {
+		t.Fatal(err)
+	}
+	pump(t, pd, 10*time.Second, "c.example. in and a.example. out", func() bool {
+		return rpzHas(pd, "c.example.") && !rpzHas(pd, "a.example.")
+	})
+
+	pd.mu.RLock()
+	defer pd.mu.RUnlock()
+	if _, ok := src.Names["sentinel.example."]; !ok {
+		t.Error("sentinel.example. left the list: the IXFR was read as a whole version")
+	}
+	if tn, ok := src.Names["b.example."]; !ok || tn.Action != tapir.DROP {
+		t.Errorf("b.example. after its action changed: %v (%v), want DROP", tn, ok)
+	}
+	if _, ok := src.Names["keep.example."]; !ok {
+		t.Error("keep.example. left the list")
+	}
+	if _, ok := src.Names["a.example."]; ok {
+		t.Error("a.example. is still in the list")
 	}
 }
 
@@ -253,7 +364,7 @@ func TestExpiredFeedLeavesTheRpz(t *testing.T) {
 
 	f := pd.rpzIn.feed(feed.Zone())
 	held := f.zone.Snapshot()
-	pd.applyFeed(f, nil) // what the engine sees once xfr has let the copy expire
+	pd.applyFeed(f, nil, nil) // what the engine sees once xfr has let the copy expire
 	if got := listNames(pd, src); len(got) != 0 {
 		t.Fatalf("an expired feed: the list holds %v", got)
 	}
@@ -261,7 +372,7 @@ func TestExpiredFeedLeavesTheRpz(t *testing.T) {
 		t.Fatal("an expired feed: a.example. is still in the RPZ")
 	}
 
-	pd.applyFeed(f, held) // confirmed again
+	pd.applyFeed(f, held, map[string]bool{"a.example." + feed.Zone(): true}) // confirmed again: read whole
 	if !rpzHas(pd, "a.example.") {
 		t.Fatal("a feed confirmed again: a.example. is not back in the RPZ")
 	}
@@ -298,8 +409,31 @@ func TestStageRuleSortsRules(t *testing.T) {
 	if _, ok := allowCatch.Names["pass.example."]; !ok {
 		t.Fatalf("a passthru rule in a denylist feed: allow_catchall holds %v", allowCatch.Names)
 	}
+	// An action that changed is reported with the added names.
+	ing.stageRule("gone.example.", "rpz-drop.")
+	if added, removed := ing.Commit(); len(added) != 1 || len(removed) != 0 ||
+		deny.Names["gone.example."].Action != tapir.DROP {
+		t.Fatalf("an action changed: added %v, removed %v, holding %v", added, removed, deny.Names)
+	}
 	// Nothing staged: every name goes.
 	if _, removed := ing.Commit(); len(removed) != 1 || len(deny.Names) != 0 {
 		t.Fatalf("an empty commit removed %v, leaving %v", removed, deny.Names)
+	}
+
+	// CommitNames applies the names it is given, and leaves the rest.
+	deny.Names["other.example."] = tapir.TapirName{Name: "other.example.", Action: tapir.NXDOMAIN}
+	deny.Names["old.example."] = tapir.TapirName{Name: "old.example.", Action: tapir.NXDOMAIN}
+	ing.stageRule("new.example.", ".")
+	added, removed := ing.CommitNames([]string{"new.example.", "old.example."})
+	if len(added) != 1 || added[0].Name != "new.example." || len(removed) != 1 || removed[0].Name != "old.example." {
+		t.Fatalf("CommitNames: added %v, removed %v, want new.example. and old.example.", added, removed)
+	}
+	if _, ok := deny.Names["other.example."]; !ok || len(deny.Names) != 2 {
+		t.Fatalf("CommitNames left %v, want other.example. and new.example.", deny.Names)
+	}
+	ing.stageRule("new.example.", "rpz-drop.")
+	if added, _ := ing.CommitNames([]string{"new.example."}); len(added) != 1 ||
+		deny.Names["new.example."].Action != tapir.DROP {
+		t.Fatalf("CommitNames, an action changed: added %v, holding %v", added, deny.Names)
 	}
 }

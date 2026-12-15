@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dnstapir/tapir"
+	"github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
@@ -23,7 +24,8 @@ import (
 // transfers by IXFR or AXFR, retries a feed that is down (at startup too),
 // takes the upstream's NOTIFYs, and stops serving a copy past its SOA EXPIRE.
 // Pop turns the version xfr holds of each feed into that source's list, and
-// hands the names whose rule changed to the publication seam.
+// hands the names whose rule changed to the publication seam. After an IXFR it
+// reads only the owners the delta changed; after a whole transfer, every one.
 
 // feedLoadWait bounds how long startup waits for a feed's first round. A feed
 // that has not loaded by then is pulled on regardless, and its names are
@@ -39,6 +41,13 @@ type rpzFeed struct {
 	// dirty is set by xfr's callbacks, on the feed's refresh goroutine, and
 	// cleared by the engine when it looks.
 	dirty atomic.Bool
+	// What OnUpdate has reported since the engine last took it: the newest
+	// version, and the owners where it may differ from the one taken before.
+	// whole: any owner may, a whole transfer was among them.
+	mu      sync.Mutex
+	next    *xfr.Snapshot
+	changed map[string]bool
+	whole   bool
 	// loaded is closed once the first round has ended, loaded or failed.
 	loaded chan struct{}
 
@@ -66,7 +75,7 @@ func newRpzFeeds(server *xfr.Server) *rpzFeeds {
 // the upstream's address only.
 func (in *rpzFeeds) add(s *tapir.WBGlist, upstream string, ing *rpzFeedIngest) (*rpzFeed, error) {
 	f := &rpzFeed{src: s, ingest: ing, loaded: make(chan struct{})}
-	changed := func() {
+	wake := func() {
 		f.dirty.Store(true)
 		select {
 		case in.wake <- struct{}{}:
@@ -76,10 +85,13 @@ func (in *rpzFeeds) add(s *tapir.WBGlist, upstream string, ing *rpzFeedIngest) (
 	z, err := in.server.AddZone(xfr.ZoneConfig{
 		Name:      s.RpzZoneName,
 		Upstreams: []xfr.PeerConf{{Addr: upstream, Key: xfr.NOKEY}},
-		// The engine reads the version and the state from xfr itself: they
-		// may have moved on again by the time it looks.
-		OnUpdate: func(*xfr.Snapshot, bool) { changed() },
-		OnStatus: func(xfr.ZoneStatus) { changed() },
+		OnUpdate: func(snap *xfr.Snapshot, changed []string) {
+			f.note(snap, changed)
+			wake()
+		},
+		// The engine reads the state from xfr itself: it may have moved on
+		// again by the time it looks.
+		OnStatus: func(xfr.ZoneStatus) { wake() },
 	})
 	if err != nil {
 		return nil, err
@@ -89,8 +101,41 @@ func (in *rpzFeeds) add(s *tapir.WBGlist, upstream string, ing *rpzFeedIngest) (
 	in.feeds[z.ZoneName] = f
 	in.mu.Unlock()
 	// The first round may have called back before the feed was in the map.
-	changed()
+	wake()
 	return f, nil
+}
+
+// note records a version OnUpdate reported, and the owners where it may differ
+// from the one before; nil: any may.
+func (f *rpzFeed) note(snap *xfr.Snapshot, changed []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next = snap
+	switch {
+	case f.whole:
+	case changed == nil:
+		f.whole, f.changed = true, nil
+	default:
+		if f.changed == nil {
+			f.changed = make(map[string]bool, len(changed))
+		}
+		for _, owner := range changed {
+			f.changed[owner] = true
+		}
+	}
+}
+
+// take is the newest version noted, and the owners where it may differ from
+// the version taken before; nil: any may. Engine goroutine.
+func (f *rpzFeed) take() (*xfr.Snapshot, map[string]bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	changed := f.changed
+	if f.whole {
+		changed = nil
+	}
+	f.changed, f.whole = nil, false
+	return f.next, changed
 }
 
 // feed is the feed of zone name, or nil.
@@ -122,11 +167,60 @@ func (in *rpzFeeds) wakeup() <-chan struct{} {
 	return in.wake
 }
 
-// serves reports whether a query is xfr's to answer: one at a feed's apex.
-// xfr answers the SOA and refuses the rest, transfers included.
-func (in *rpzFeeds) serves(r *dns.Msg) bool {
-	return in != nil && r.Opcode == dns.OpcodeQuery && len(r.Question) == 1 &&
-		in.feed(r.Question[0].Name) != nil
+// holding is the feed whose zone qname is in, its apex included, or nil.
+func (in *rpzFeeds) holding(qname string) *rpzFeed {
+	if in == nil {
+		return nil
+	}
+	name := dns.CanonicalName(qname)
+	in.mu.RLock()
+	defer in.mu.RUnlock()
+	for off, end := 0, false; !end; off, end = dns.NextLabel(name, off) {
+		if f := in.feeds[name[off:]]; f != nil {
+			return f
+		}
+	}
+	return nil
+}
+
+// answer answers a query for qname, a name in the feed, from the version xfr
+// serves of it: the RRset of qtype, or else a CNAME (the rule), or NODATA, or
+// NXDOMAIN for a name with nothing. SERVFAIL with no version served. xfr
+// answers the SOA, AXFR and IXFR at the apex itself.
+func (f *rpzFeed) answer(w dns.ResponseWriter, r *dns.Msg, qname string, qtype uint16) error {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	snap := f.zone.Snapshot()
+	if snap == nil || snap.SOA == nil {
+		m.Rcode = dns.RcodeServerFailure
+		return w.WriteMsg(m)
+	}
+	m.Authoritative = true
+	od := snap.Owner(qname)
+	var rrsets []core.RRset
+	if od != nil && od.RRtypes != nil {
+		if qtype == dns.TypeANY {
+			for _, t := range od.RRtypes.Keys() {
+				if rrset, ok := od.RRtypes.Get(t); ok {
+					rrsets = append(rrsets, rrset)
+				}
+			}
+		} else if rrset, ok := od.RRtypes.Get(qtype); ok {
+			rrsets = append(rrsets, rrset)
+		} else if rrset, ok := od.RRtypes.Get(dns.TypeCNAME); ok {
+			rrsets = append(rrsets, rrset)
+		}
+	}
+	for _, rrset := range rrsets {
+		m.Answer = append(m.Answer, rrset.RRs...)
+	}
+	if len(m.Answer) == 0 {
+		if od == nil {
+			m.Rcode = dns.RcodeNameError
+		}
+		m.Ns = append(m.Ns, snap.SOA)
+	}
+	return w.WriteMsg(m)
 }
 
 // refreshFeeds brings each feed's list up to the version xfr holds of it.
@@ -139,7 +233,12 @@ func (pd *PopData) refreshFeeds() {
 		if !f.dirty.Swap(false) {
 			continue
 		}
-		pd.applyFeed(f, f.zone.Snapshot())
+		snap, changed := f.take()
+		if f.zone.Snapshot() == nil {
+			// Past EXPIRE, or not loaded yet: no version is served.
+			snap, changed = nil, nil
+		}
+		pd.applyFeed(f, snap, changed)
 		if st := f.zone.Status(); !f.ended && (st.State != xfr.ZoneUnloaded || st.Err != nil) {
 			f.ended = true
 			close(f.loaded)
@@ -149,36 +248,39 @@ func (pd *PopData) refreshFeeds() {
 }
 
 // applyFeed makes snap the version of the feed that its list holds, and
-// touches the names whose rule changed. A nil snap is no version: the feed is
+// touches the names whose rule changed. changed is the owners where snap may
+// differ from the version the list holds, as OnUpdate reported them; nil: any
+// may, and every owner of snap is read. A nil snap is no version: the feed is
 // past EXPIRE, and its names leave the list until it is confirmed again.
 // Engine goroutine.
-func (pd *PopData) applyFeed(f *rpzFeed, snap *xfr.Snapshot) {
+func (pd *PopData) applyFeed(f *rpzFeed, snap *xfr.Snapshot, changed map[string]bool) {
 	if snap == f.applied {
 		return
 	}
-	if snap != nil {
-		zone := f.zone.ZoneName
-		for owner, od := range snap.Data {
-			if od == nil || od.RRtypes == nil {
-				continue
-			}
-			rrset, ok := od.RRtypes.Get(dns.TypeCNAME)
-			if !ok || len(rrset.RRs) == 0 {
-				continue
-			}
-			cname, ok := rrset.RRs[0].(*dns.CNAME)
-			name := strings.TrimSuffix(owner, zone)
-			if !ok || name == "" {
-				continue
-			}
-			f.ingest.stageRule(name, cname.Target)
-		}
-	} else {
+	var added, removed []tapir.Domain
+	switch {
+	case snap == nil:
 		pd.Logger.Printf("RPZ feed %s: no version is served (expired); its names leave the %s list",
 			f.zone.ZoneName, f.src.Name)
+		added, removed = f.ingest.Commit()
+	case changed == nil || f.applied == nil:
+		for owner, od := range snap.Data {
+			if name := f.listName(owner); name != "" {
+				f.stage(name, od)
+			}
+		}
+		added, removed = f.ingest.Commit()
+	default:
+		names := make([]string, 0, len(changed))
+		for owner := range changed {
+			if name := f.listName(owner); name != "" {
+				names = append(names, name)
+				f.stage(name, snap.Data[owner])
+			}
+		}
+		added, removed = f.ingest.CommitNames(names)
 	}
 	f.applied = snap
-	added, removed := f.ingest.Commit()
 	if len(added) == 0 && len(removed) == 0 {
 		return
 	}
@@ -186,10 +288,31 @@ func (pd *PopData) applyFeed(f *rpzFeed, snap *xfr.Snapshot) {
 	if snap != nil {
 		serial = snap.Serial
 	}
-	pd.Logger.Printf("RPZ feed %s: serial %d: %d names added, %d removed", f.zone.ZoneName, serial,
-		len(added), len(removed))
+	pd.Logger.Printf("RPZ feed %s: serial %d: %d names added or changed, %d removed", f.zone.ZoneName,
+		serial, len(added), len(removed))
 	pd.touchDomains(added, removed)
 	pd.publishSoon(false)
+}
+
+// listName is the name in the list for owner, a canonical name in the feed's
+// zone: owner without the zone. "" for the apex.
+func (f *rpzFeed) listName(owner string) string {
+	return strings.TrimSuffix(owner, f.zone.ZoneName)
+}
+
+// stage stages the rule at od, the owner of name in the list: its CNAME
+// target is the action. Nothing is staged for an owner without one.
+func (f *rpzFeed) stage(name string, od *xfr.OwnerData) {
+	if od == nil || od.RRtypes == nil {
+		return
+	}
+	rrset, ok := od.RRtypes.Get(dns.TypeCNAME)
+	if !ok || len(rrset.RRs) == 0 {
+		return
+	}
+	if cname, ok := rrset.RRs[0].(*dns.CNAME); ok {
+		f.ingest.stageRule(name, cname.Target)
+	}
 }
 
 // reportFeedStatus sends an rpz-inbound status when it has changed: Fail

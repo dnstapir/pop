@@ -33,7 +33,8 @@ import (
 // SOA, AXFR and IXFR for the zone, saves each serial before it is served, and
 // NOTIFYs the downstreams, resending until they answer. Nothing in pop serves
 // a transfer itself any more. The feeds come in through the same xfr.Server
-// (rpzin.go).
+// (rpzin.go). Pop's DNS servers hand every request to xfr, and xfr hands pop's
+// handler what is not its own (dnshandler.go).
 
 // maxIxfrDeltas bounds the IXFR history in versions. A downstream further
 // behind is sent the whole zone.
@@ -43,12 +44,6 @@ const maxIxfrDeltas = 1000
 type rpzOut struct {
 	server *xfr.Server // pulls the feeds too
 	zone   *xfr.Served
-	// handler is xfr's, for the queries at the apex of the RPZ and of the
-	// feeds, and for every NOTIFY. tsig goes on every
-	// dns.Server that hands it requests: miekg reports a signed request on a
-	// server without a TsigProvider as verified.
-	handler dns.Handler
-	tsig    dns.TsigProvider
 	// notified is the NOTIFY state last reported; engine goroutine only.
 	notified string
 }
@@ -80,22 +75,11 @@ func newRpzOut(zone string, downstreams map[string]RpzDownstream, allow []string
 	if err != nil {
 		return nil, err
 	}
-	// Install sets a dns.Server's Handler and TsigProvider. Pop's own servers
-	// keep pop's handler, which hands xfr the queries that are xfr's.
-	var into dns.Server
-	server.Install(&into)
-	return &rpzOut{server: server, zone: z, handler: into.Handler, tsig: into.TsigProvider}, nil
+	return &rpzOut{server: server, zone: z}, nil
 }
 
 // published reports whether xfr serves a version of the RPZ yet.
 func (o *rpzOut) published() bool { return o.zone.Snapshot() != nil }
-
-// serves reports whether a request is xfr's to answer: a query at the RPZ
-// apex (SOA, AXFR, IXFR; xfr refuses the rest).
-func (o *rpzOut) serves(r *dns.Msg) bool {
-	return o != nil && r.Opcode == dns.OpcodeQuery && len(r.Question) == 1 &&
-		strings.EqualFold(dns.Fqdn(r.Question[0].Name), o.zone.ZoneName)
-}
 
 // BootstrapRpzOutput sets up the RPZ's output: the zone in xfr, and pop's own
 // snapshot of it, empty, at the cached serial.
