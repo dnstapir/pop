@@ -43,7 +43,7 @@ func writeConfigs(p *Pop, cfg PopConfig, apiPort, tlsPort, bootPort, bootTLSPort
 	// certificate rather than requiring the operator to supply real ones for a
 	// listener no test uses. Same family as issue #191: a component that could
 	// simply not be offered takes the whole daemon down instead.
-	if err := mintCerts(p.WorkDir); err != nil {
+	if err := mintCerts(p.WorkDir, 24*time.Hour); err != nil {
 		return fmt.Errorf("minting rig certificates: %w", err)
 	}
 
@@ -227,10 +227,16 @@ policy:
 `, p.WorkDir)
 }
 
+// MintCerts writes a throwaway CA (ca.crt) and a server certificate for
+// 127.0.0.1 and localhost (server.crt, server.key) into dir/certs, valid for
+// validity. pop will not start without a certificate for its HTTPS API
+// listener; rig-certs makes them for a pop run outside the Go tests.
+func MintCerts(dir string, validity time.Duration) error { return mintCerts(dir, validity) }
+
 // mintCerts writes a throwaway CA and a server certificate for 127.0.0.1 into
 // dir/certs. They exist only to let pop's HTTPS listener start; nothing in the
 // rig connects to it.
-func mintCerts(dir string) error {
+func mintCerts(dir string, validity time.Duration) error {
 	cdir := filepath.Join(dir, "certs")
 	if err := os.MkdirAll(cdir, 0o755); err != nil {
 		return err
@@ -244,7 +250,7 @@ func mintCerts(dir string) error {
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "pop-rig-ca"},
 		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotAfter:              time.Now().Add(validity),
 		IsCA:                  true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
@@ -266,7 +272,7 @@ func mintCerts(dir string) error {
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "pop-rig"},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotAfter:     time.Now().Add(validity),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},

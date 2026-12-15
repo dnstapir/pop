@@ -1,0 +1,65 @@
+# rig/rpzfeeds: pop fed by three RPZ feeds, with its decisions posted to
+# fake-edm. A template: pop-box.sh start fills in @VAR@ (its working
+# directory) and @APIKEY@ and writes the result to /etc/dnstapir, the only
+# place pop reads its configuration.
+log:
+   mode:        normal
+   file:        @VAR@/log/pop.log
+   verbose:     false
+   debug:       false
+
+services:
+   rpz:
+      zonename:       rpz.pop.test.
+      serialcache:    @VAR@/cache/pop-serial.yaml
+      publishcadence: 5s
+   edm:
+      url:            http://127.0.0.1:8445     # fake-edm, plain HTTP on loopback
+   reaper:
+      interval:       3600
+   refreshengine:
+      active:         true
+
+service:
+   minrefresh:        60
+   maxrefresh:        3600
+
+apiserver:
+   active:          true
+   name:            pop-api
+   key:             @APIKEY@
+   addresses:       [ 127.0.0.1:9099 ]
+   tlsaddresses:    [ 127.0.0.1:9098 ]
+
+dnsengine:
+   active:          true
+   name:            pop-dns
+   addresses:       [ 127.0.0.1:5354 ]
+   logfile:         @VAR@/log/pop-dnsengine.log
+   verbose:         false
+   debug:           false
+
+bootstrapserver:
+   active:          false
+   name:            pop-bootstrap
+   addresses:       [ 127.0.0.1:9097 ]
+   tlsaddresses:    [ 127.0.0.1:9096 ]
+   logfile:         @VAR@/log/pop-bootstrap.log
+
+tapir:
+   mqtt:
+      mode:         ignored                      # fed by RPZ transfer only
+      logfile:      @VAR@/log/pop-mqtt.log
+   config:
+      active:       false
+   status:
+      active:       false
+
+# Throwaway certificates from rig-certs, for pop's HTTPS API listener on
+# loopback, which nothing here uses; pop will not start without them.
+certs:
+   certdir:         @VAR@/certs
+   cacertfile:      @VAR@/certs/ca.crt
+   tapir-pop:
+      cert:         @VAR@/certs/server.crt
+      key:          @VAR@/certs/server.key

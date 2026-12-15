@@ -1,0 +1,31 @@
+# rig/rpzfeeds: the three synthetic feeds, as doubtlists, so that a name is
+# filtered only when two or more feeds list it. pop-box.sh fills in the
+# upstreams from FEED1_UPSTREAM, FEED2_UPSTREAM and FEED3_UPSTREAM.
+sources:
+   feed1:
+      active:      true
+      name:        feed1
+      description: "synthetic RPZ feed 1"
+      type:        doubtlist
+      format:      rpz
+      source:      xfr
+      upstream:    "@FEED1_UPSTREAM@"
+      zone:        feed1.rpz.test.
+   feed2:
+      active:      true
+      name:        feed2
+      description: "synthetic RPZ feed 2"
+      type:        doubtlist
+      format:      rpz
+      source:      xfr
+      upstream:    "@FEED2_UPSTREAM@"
+      zone:        feed2.rpz.test.
+   feed3:
+      active:      true
+      name:        feed3
+      description: "synthetic RPZ feed 3"
+      type:        doubtlist
+      format:      rpz
+      source:      xfr
+      upstream:    "@FEED3_UPSTREAM@"
+      zone:        feed3.rpz.test.

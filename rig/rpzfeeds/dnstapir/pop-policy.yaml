@@ -1,0 +1,17 @@
+# rig/rpzfeeds: a doubtlist name is filtered when two or more feeds list it.
+policy:
+   logfile:  @VAR@/log/pop-policy.log
+   allowlist:
+      action:  allowlist
+   denylist:
+      action:  nxdomain
+   doubtlist:
+      numsources:
+         limit:   2
+         action:  nxdomain
+      numtapirtags:
+         limit:   2
+         action:  drop
+      denytapir:
+         tags:    [ likelymalware, badip ]
+         action:  drop
