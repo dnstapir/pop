@@ -295,18 +295,10 @@ func (pd *PopData) ProcessTapirUpdate(tm tapir.TapirMsg) (bool, error) {
 		delete(wbgl.Names, dns.Fqdn(tname.Name))
 	}
 
-	// GenerateRpzIxfr computes the delta AND publishes the new snapshot (the
-	// applied zone), so there is no separate apply step that could half-update
-	// state on error (fixes #165). It returns an empty RpzIxfr when the update
-	// produced no policy change.
-	ixfr, err := pd.GenerateRpzIxfr(&tm)
-	if err != nil {
-		return false, err
-	}
-	if ixfr.FromSerial == ixfr.ToSerial {
-		// no change -> no new snapshot was published, nothing to notify
-		return true, nil
-	}
-	err = pd.NotifyDownstreams()
-	return true, err // return to RefreshEngine
+	// The lists now say what this update says. The publication seam decides
+	// the names it touched and publishes them, now or on its cadence
+	// (publish.go).
+	pd.touchDomains(tm.Added, tm.Removed)
+	pd.publishSoon(false)
+	return true, nil // return to RefreshEngine
 }

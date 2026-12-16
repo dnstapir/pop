@@ -47,6 +47,19 @@ type ServicesConf struct {
 	Rpz struct {
 		ZoneName    string `validate:"required"`
 		SerialCache string `validate:"required"`
+		// PublishCadence is the shortest time between two publishes of the
+		// RPZ, as a duration ("5s"). Unset: DefaultPublishCadence. "0s":
+		// every change is published at once.
+		PublishCadence string
+	}
+
+	// Edm is where pop POSTs the decision behind each name it filters
+	// (edmfeed). Unset Url: no feed.
+	Edm struct {
+		Url    string
+		CaCert string // CA that EDM's certificate chains to; unset: the system's
+		Cert   string // pop's client certificate, with Key; unset: none
+		Key    string
 	}
 
 	Reaper struct {

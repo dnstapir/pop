@@ -80,6 +80,10 @@ keystore:
 | `log.debug` | no | Forwarded to the sources library to enable debug source logging |
 | `services.rpz.zonename` | yes | RPZ zone name served to downstream resolvers |
 | `services.rpz.serialcache` | yes | File where the current RPZ serial is persisted across restarts |
+| `services.rpz.publishcadence` | no | Shortest time between two publishes of the RPZ, as a duration (`5s`, the default). Changes within it are published together. `0s` publishes each change at once |
+| `services.edm.url` | no | Where pop POSTs the decision behind each name it filters (see `edmfeed`). Unset: no feed |
+| `services.edm.cacert` | no | CA that EDM's certificate chains to. Unset: the system's |
+| `services.edm.cert`, `services.edm.key` | no | pop's client certificate and key for the feed, both or neither |
 | `services.reaper.interval` | yes | Interval in seconds for the cleanup (reaper) goroutine |
 | `services.refreshengine.active` | yes | Enable the periodic RPZ refresh engine |
 | `service.reset_soa_serial` | no | Reset the RPZ SOA serial on startup (note: singular `service`, not `services`) |

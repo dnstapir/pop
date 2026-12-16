@@ -107,6 +107,19 @@ func NewPopData(conf *Config, lg *log.Logger) (*PopData, error) {
 		POPExiter("Error parsing policy: %v", err)
 	}
 
+	cadence, err := publishCadence()
+	if err != nil {
+		POPExiter("%v", err)
+	}
+	pd.gate = newPublishGate(cadence)
+	pd.Logger.Printf("NewPopData: the RPZ is published at most once per %v", cadence)
+
+	pd.edm, err = newEdmFeed(viper.GetString("services.edm.url"), viper.GetString("services.edm.cacert"),
+		viper.GetString("services.edm.cert"), viper.GetString("services.edm.key"), rpzdata.ZoneName, lg)
+	if err != nil {
+		POPExiter("Error setting up the EDM feed: %v", err)
+	}
+
 	// Note: We can not parse data sources here, as RefreshEngine has not yet started.
 	conf.PopData = &pd
 	return &pd, nil

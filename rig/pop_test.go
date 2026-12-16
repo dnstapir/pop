@@ -148,7 +148,6 @@ func TestPopFollowsUpstreamChanges(t *testing.T) {
 // resolved" -- and nothing tested it before.
 func TestAllowlistBeatsDenylist(t *testing.T) {
 	requireEtc(t)
-	reproducesOpenBug(t, "#175", "the full rebuild bypasses allowlist precedence")
 
 	const contested = "contested.example."
 	feed := newFeedT(t, "deny.rig.test.")

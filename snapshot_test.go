@@ -340,11 +340,11 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 	for r := 0; r < rounds; r++ {
 		name := dns.Fqdn("n" + strconv.Itoa(r%32) + ".example")
 		feed.Names[name] = tapir.TapirName{Name: name}
-		if _, err := pd.GenerateRpzIxfr(&tapir.TapirMsg{Added: []tapir.Domain{{Name: name}}}); err != nil {
+		if _, err := pd.GenerateRpzIxfr([]string{name}); err != nil {
 			t.Fatalf("GenerateRpzIxfr add: %v", err)
 		}
 		delete(feed.Names, name)
-		if _, err := pd.GenerateRpzIxfr(&tapir.TapirMsg{Removed: []tapir.Domain{{Name: name}}}); err != nil {
+		if _, err := pd.GenerateRpzIxfr([]string{name}); err != nil {
 			t.Fatalf("GenerateRpzIxfr remove: %v", err)
 		}
 	}
@@ -357,13 +357,14 @@ func TestGenerateRpzIxfrConcurrentWithReaders(t *testing.T) {
 	}
 }
 
-// --- reaper two-phase commit (CodeRabbit reaper.go finding) -----------------
+// --- reaper retry (CodeRabbit reaper.go finding) ------------------------------
 //
-// If the snapshot publish fails, the reaper must keep the ReaperData bucket so
-// the next tick can retry — otherwise the expired names are gone from pd.Lists
-// but never removed from the served zone, and the retry source is lost.
+// If the publish fails, the expired names must still leave the served zone
+// later. The reaper hands them to the publication seam, which keeps them
+// pending until a publish succeeds; the ReaperData bucket is no longer the
+// retry source.
 
-func TestReaperKeepsReaperDataOnPublishFailure(t *testing.T) {
+func TestReaperRemovalSurvivesAFailedPublish(t *testing.T) {
 	pd := newSnapshotTestPopData()
 	pd.Policy = PopPolicy{Logger: discardLogger(), AllowlistAction: tapir.ALLOWLIST, DenylistAction: tapir.NODATA,
 		Doubtlist: DoubtlistPolicy{NumSources: 1, NumSourcesAction: tapir.NXDOMAIN}}
@@ -383,22 +384,37 @@ func TestReaperKeepsReaperDataOnPublishFailure(t *testing.T) {
 		"allowlist": {}, "denylist": {}, "doubtlist": {"feed": feed},
 	}
 
-	// Force GenerateRpzIxfr to fail: no snapshot published yet -> it errors.
-	// (pd.snapshot is the zero value here.)
-	err := pd.Reaper(false)
-	if err == nil {
-		t.Fatalf("expected Reaper to return the publish error, got nil")
+	// The publish fails: no snapshot has been published yet (pd.snapshot is
+	// the zero value here).
+	if err := pd.Reaper(false); err != nil {
+		t.Fatalf("Reaper: %v", err)
 	}
-	// The name was removed from the source list (phase 1)...
 	if _, still := feed.Names[name]; still {
-		t.Errorf("name should have been removed from Names in phase 1")
+		t.Errorf("name should have been removed from Names")
 	}
-	// ...but the ReaperData bucket MUST survive for the next tick to retry.
-	if _, ok := feed.ReaperData[timekey]; !ok {
-		t.Errorf("ReaperData[timekey] was cleared despite publish failure; retry data lost")
+	if _, pending := pd.gate.pending[name]; !pending {
+		t.Fatalf("the publish failed and %q is no longer pending: the removal is lost", name)
 	}
-	if !feed.ReaperData[timekey][name] {
-		t.Errorf("ReaperData bucket no longer contains %q after failed publish", name)
+	if pd.publishTimer() == nil {
+		t.Errorf("the publish failed and no retry is scheduled")
+	}
+
+	// Once a zone is published -- holding the expired name -- the retry
+	// removes it.
+	pd.snapshot.Store(&ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1),
+		Data: map[string]*tapir.RpzName{pd.rpzKey(name): pd.rpzName(name, tapir.NXDOMAIN)}})
+	if err := pd.publishPending(); err != nil {
+		t.Fatalf("publishPending: %v", err)
+	}
+	snap := pd.snapshot.Load()
+	if _, still := snap.Data[pd.rpzKey(name)]; still {
+		t.Errorf("%q is still served after the retry", name)
+	}
+	if snap.Serial != 2 {
+		t.Errorf("serial %d after the retry, want 2", snap.Serial)
+	}
+	if len(pd.gate.pending) != 0 {
+		t.Errorf("names still pending after a successful publish: %v", pd.gate.pending)
 	}
 }
 
@@ -410,6 +426,7 @@ func newSnapshotTestPopData() *PopData {
 	pd := &PopData{}
 	pd.Logger = discardLogger()
 	pd.Rpz = RpzData{ZoneName: "rpz.zone.", CurrentSerial: 1}
+	pd.gate = newPublishGate(0)
 	return pd
 }
 

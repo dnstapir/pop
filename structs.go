@@ -42,6 +42,14 @@ type PopData struct {
 	// goroutine (plus the guarded startup window).
 	Rpz RpzData
 
+	// publishMu guards the publication seam (publish.go): the names waiting
+	// to be published, its timer, the EDM feed's record of what it has sent,
+	// and the publishes themselves. GenerateRpzAxfr also runs at startup, off
+	// the engine goroutine, so a comment saying "engine only" would not do.
+	publishMu sync.Mutex
+	gate      publishGate
+	edm       *edmFeed // nil: no EDM feed configured
+
 	RpzSources        map[string]*tapir.ZoneData // input feeds (generic zones); engine-side
 	Downstreams       map[string]RpzDownstream   // map[ipaddr]RpzDownstream
 	downstreamSerials *downstreamTracker         // SOA serials by downstream IP; own mutex

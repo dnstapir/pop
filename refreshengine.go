@@ -49,7 +49,7 @@ type RefreshCounter struct {
 }
 
 // applyUpstreamDelta turns a completed transfer into a delta, applies it to the
-// source's name set, and optionally publishes it.
+// source's name set, and optionally hands its names to the publication seam.
 //
 // Every path that transfers an RPZ source must call this. The parse function
 // stages into the ingest rather than writing to the source directly (#197), so
@@ -73,13 +73,8 @@ func (pd *PopData) applyUpstreamDelta(zone string, ing *rpzFeedIngest, publish b
 	if !publish {
 		return
 	}
-	if _, err := pd.GenerateRpzIxfr(&tapir.TapirMsg{Added: added, Removed: removed}); err != nil {
-		log.Printf("RefreshEngine: %s: Error from GenerateRpzIxfr(): %v", zone, err)
-		return
-	}
-	if err := pd.NotifyDownstreams(); err != nil {
-		log.Printf("RefreshEngine: Error notifying downstreams: %v", err)
-	}
+	pd.touchDomains(added, removed)
+	pd.publishSoon(false)
 }
 
 func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
@@ -313,8 +308,15 @@ func (pd *PopData) RefreshEngine(conf *Config, stopch chan struct{}) {
 				}
 			}
 
+		case <-pd.publishTimer():
+			// The cadence has run out on names waiting to be published.
+			if err := pd.publishPending(); err != nil {
+				log.Printf("RefreshEngine: publish: %v", err)
+			}
+
 		case <-refreshTicker.C:
 			ObservationsCh = pd.TapirObservations // stupid kludge
+			pd.edmResync()
 			// log.Printf("RefEng: ticker. refCounters: %v", refreshCounters)
 			for zone, rc := range refreshCounters {
 				// log.Printf("RefEng: ticker for %s: curref: %d", zone, v.CurRefresh)
