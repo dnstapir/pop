@@ -1,0 +1,34 @@
+# rig/rpzfeeds: an example of serving the three feeds from tdns-auth, as a
+# file to include from its configuration:
+#
+#    include:
+#       - { file: /etc/tdns/rpzfeeds-zones.yaml, merge: true }
+#
+# with the zone files from gen-feeds.sh in /etc/tdns/zones/rpzfeeds/. Any
+# primary will do (one each, or one for all three): what matters is that the
+# box running pop may transfer the zones. Replace the documentation addresses
+# below with the box's address as the primary sees it. pop pulls without
+# TSIG.
+#
+# No notify: is needed. Each feed's SOA refresh is 60 s, so pop polls and
+# picks up a new serial within a minute; add notify: to the box's address and
+# port 5354 if the primary can reach it.
+zones:
+   - name:        feed1.rpz.test.
+     type:        primary
+     zonefile:    /etc/tdns/zones/rpzfeeds/feed1.rpz.test.zone
+     downstreams:
+        - { prefix: "192.0.2.10/32", key: NOKEY }
+        - { prefix: "2001:db8::10/128", key: NOKEY }
+   - name:        feed2.rpz.test.
+     type:        primary
+     zonefile:    /etc/tdns/zones/rpzfeeds/feed2.rpz.test.zone
+     downstreams:
+        - { prefix: "192.0.2.10/32", key: NOKEY }
+        - { prefix: "2001:db8::10/128", key: NOKEY }
+   - name:        feed3.rpz.test.
+     type:        primary
+     zonefile:    /etc/tdns/zones/rpzfeeds/feed3.rpz.test.zone
+     downstreams:
+        - { prefix: "192.0.2.10/32", key: NOKEY }
+        - { prefix: "2001:db8::10/128", key: NOKEY }

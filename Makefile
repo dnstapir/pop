@@ -78,6 +78,12 @@ riglab: build outdir
 rig-cli: outdir
 	$(GOTEST) build $(GOFLAGS) -o $(OUT)/rig-cli ./rig/cmd/rig-cli
 
+# The RPZ feeds rig (rig/rpzfeeds): pop, fake-edm and rig-certs, for the box
+# that runs pop. Built like pop, so GOOS/GOARCH cross-build all three.
+rpzfeeds: build outdir
+	$(GO) build $(GOFLAGS) -o $(OUT)/fake-edm ./cmd/fake-edm
+	$(GO) build $(GOFLAGS) -o $(OUT)/rig-certs ./rig/cmd/rig-certs
+
 # Same suite plus a coverage profile on disk, for looking at rather than gating.
 test-coverage: outdir
 	$(GOTEST) test -race -coverprofile=$(OUT)/coverage.out ./...
@@ -122,4 +128,4 @@ deb: build
 	sed -e "s/@@VERSION@@/$(DEB_VERSION)/g" $(OUT)/deb/DEBIAN/control.in > $(OUT)/deb/DEBIAN/control
 	dpkg-deb -b $(OUT)/deb/ $(OUT)/$(PROG)-$(DEB_VERSION).deb
 
-.PHONY: build clean generate test test-coverage riglab rig-cli
+.PHONY: build clean generate test test-coverage riglab rig-cli rpzfeeds

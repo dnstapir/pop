@@ -1,0 +1,2 @@
+# rig/rpzfeeds: no downstream resolver; only query.sh asks pop.
+outputs: {}
