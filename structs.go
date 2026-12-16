@@ -16,7 +16,6 @@ import (
 type PopData struct {
 	mu                     sync.RWMutex
 	Lists                  map[string]map[string]*tapir.WBGlist
-	RpzRefreshCh           chan RpzRefresh
 	RpzCommandCh           chan RpzCmdData
 	TapirMqttEngineRunning bool
 	TapirMqttCmdCh         chan tapir.MqttEngineCmd
@@ -53,9 +52,10 @@ type PopData struct {
 
 	// rpzOut is the RPZ in xfr, which serves it and NOTIFYs the downstreams.
 	rpzOut *rpzOut
+	// rpzIn is the RPZ feeds in xfr, which pulls them.
+	rpzIn *rpzFeeds
 
-	RpzSources     map[string]*tapir.ZoneData // input feeds (generic zones); engine-side
-	Downstreams    map[string]RpzDownstream   // map[ipaddr]RpzDownstream; fixed at startup
+	Downstreams    map[string]RpzDownstream // map[ipaddr]RpzDownstream; fixed at startup
 	ReaperInterval time.Duration
 	MqttEngine     *tapir.MqttEngine
 	Verbose        bool

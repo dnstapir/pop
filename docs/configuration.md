@@ -27,12 +27,12 @@ services:
   reaper:
     interval: 3600
   refreshengine:
-    active: true           # Enable the periodic RPZ refresh engine
+    active: true           # Run the engine that applies the feeds' changes and publishes
 
 # Note: a few legacy keys live under the singular "service:" key (not "services:")
 service:
-  reset_soa_serial: false  # If true, reset RPZ SOA serial on startup
-  maxrefresh: 3600         # Upper bound (seconds) for refresh interval
+  minrefresh: 60           # Lower bound (seconds) on a feed's SOA REFRESH and RETRY
+  maxrefresh: 3600         # Upper bound (seconds) on a feed's SOA REFRESH and RETRY
 
 tapir:
   config:
@@ -86,9 +86,10 @@ keystore:
 | `services.edm.cacert` | no | CA that EDM's certificate chains to. Unset: the system's |
 | `services.edm.cert`, `services.edm.key` | no | pop's client certificate and key for the feed, both or neither |
 | `services.reaper.interval` | yes | Interval in seconds for the cleanup (reaper) goroutine |
-| `services.refreshengine.active` | yes | Enable the periodic RPZ refresh engine |
-| `service.reset_soa_serial` | no | Reset the RPZ SOA serial on startup (note: singular `service`, not `services`) |
-| `service.maxrefresh` | no | Upper bound in seconds applied to refresh intervals (note: singular `service`) |
+| `services.refreshengine.active` | yes | Run the engine that applies what the feeds bring in, decides and publishes. Off: the feeds are still pulled, but nothing is published |
+| `service.minrefresh` | no | Lower bound in seconds on a feed's SOA REFRESH and RETRY; 0 or unset: 60 (note: singular `service`, not `services`) |
+| `service.maxrefresh` | no | Upper bound in seconds on a feed's SOA REFRESH and RETRY; 0 or unset: 28800 (note: singular `service`) |
+| `service.reset_soa_serial` | no | No longer read: pop holds no serial of its own for a feed |
 | `tapir.config.active` | no | Enable receiving TAPIR global config updates via MQTT |
 | `tapir.config.topic` | required when `tapir.config.active: true` | MQTT topic carrying TAPIR global config |
 | `tapir.mqtt.logfile` | no | Dedicated log file for TAPIR MQTT traffic |
@@ -171,7 +172,7 @@ sources:
 | `bootstrapkey` | no | Path to the bootstrap authentication key (`source: mqtt` only) |
 | `filename` | required when `source: file` | Path to the local file |
 | `immutable` | no | MQTT sources only: if `true`, the source ignores TAPIR global config updates that would otherwise replace it. Has no effect on `file` or `xfr` sources |
-| `upstream` | required when `source: xfr` | Upstream DNS server address `host:port` for zone transfer |
+| `upstream` | required when `source: xfr` | The feed's primary, `host:port` (a host name is looked up). Pop asks it for IXFR and falls back to AXFR, and takes the feed's NOTIFYs from its address only |
 | `zone` | required when `source: xfr` | Zone name to transfer |
 
 **Note on `type: allowlist` with DAWG format:** DAWG files are only supported for `type: allowlist`.

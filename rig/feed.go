@@ -105,7 +105,40 @@ func NewFeed(zone string) (*Feed, error) {
 	if f.addr == "" {
 		return nil, fmt.Errorf("rig: could not get a matching udp/tcp port: %w", lastErr)
 	}
+	if err := f.serve(); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
 
+// NewFeedAt is NewFeed on addr: a feed that comes up where pop was told one
+// would be, after pop has started.
+func NewFeedAt(zone, addr string) (*Feed, error) {
+	f := &Feed{
+		zone:   dns.Fqdn(zone),
+		serial: 1,
+		rules:  map[string]Action{},
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("rig: listening on tcp: %w", err)
+	}
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("rig: listening on udp: %w", err)
+	}
+	f.addr = addr
+	f.tcp = &dns.Server{Listener: l, Handler: dns.HandlerFunc(f.handle)}
+	f.udp = &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(f.handle)}
+	if err := f.serve(); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// serve starts the feed's servers.
+func (f *Feed) serve() error {
 	started := make(chan error, 2)
 	go func() { started <- f.tcp.ActivateAndServe() }()
 	go func() { started <- f.udp.ActivateAndServe() }()
@@ -115,11 +148,11 @@ func NewFeed(zone string) (*Feed, error) {
 	select {
 	case err := <-started:
 		if err != nil {
-			return nil, fmt.Errorf("rig: feed for %s failed to start: %w", f.zone, err)
+			return fmt.Errorf("rig: feed for %s failed to start: %w", f.zone, err)
 		}
 	case <-time.After(200 * time.Millisecond):
 	}
-	return f, nil
+	return nil
 }
 
 // Addr is the host:port pop should be pointed at.

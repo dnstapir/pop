@@ -10,8 +10,6 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
-
-	"github.com/dnstapir/tapir"
 )
 
 // var RpzZones = make(map[string]*tapir.ZoneData, 5)
@@ -22,16 +20,14 @@ func DnsEngine(conf *Config) error {
 
 	//      verbose := viper.GetBool("dnsengine.verbose")
 	//      debug := viper.GetBool("dnsengine.debug")
-	dns.HandleFunc(".", createHandler(conf))
 
 	conf.Loggers.Dnsengine.Printf("DnsEngine: addresses: %v", addresses)
 	for _, addr := range addresses {
 		for _, net := range []string{"udp", "tcp"} {
 			go func(addr, net string) {
 				conf.Loggers.Dnsengine.Printf("DnsEngine: serving on %s (%s)\n", addr, net)
-				// xfr's TsigProvider: it checks the TSIG of the requests it
-				// is handed (see rpzOut).
-				server := &dns.Server{Addr: addr, Net: net, TsigProvider: conf.PopData.rpzOut.tsig}
+				server := &dns.Server{Addr: addr, Net: net}
+				installHandlers(conf, server)
 
 				// Must bump the buffer size of incoming UDP msgs, as updates
 				// may be much larger then queries
@@ -47,292 +43,65 @@ func DnsEngine(conf *Config) error {
 	return nil
 }
 
-func createHandler(conf *Config) func(w dns.ResponseWriter, r *dns.Msg) {
+// installHandlers has srv hand every request to xfr, which answers the SOA,
+// AXFR and IXFR at the apex of the RPZ and of each feed, and a feed's NOTIFY
+// from its upstream, and hands pop's handler the rest. It sets the Handler
+// and the TsigProvider together: miekg reports a signed request on a
+// dns.Server without a TsigProvider as verified.
+func installHandlers(conf *Config, srv *dns.Server) {
+	xs := conf.PopData.rpzOut.server
+	xs.SetDefaultHandler(createHandler(conf))
+	xs.Install(srv)
+}
+
+// createHandler is pop's handler: xfr hands it the requests that are not xfr's
+// (installHandlers). Pop answers the queries for the names in the RPZ from its
+// snapshot and those for the names in a feed from xfr's version of it, and
+// refuses the rest: a NOTIFY for the RPZ, and anything for a zone pop has not.
+func createHandler(conf *Config) dns.HandlerFunc {
 
 	pd := conf.PopData
 	lg := conf.Loggers.Dnsengine
-	zonech := conf.PopData.RpzRefreshCh
 
-	//	var rrtypes []string
+	refuse := func(w dns.ResponseWriter, r *dns.Msg, rcode int) {
+		m := new(dns.Msg)
+		m.SetRcode(r, rcode)
+		if err := w.WriteMsg(m); err != nil {
+			lg.Printf("Error from WriteMsg(): %v", err)
+		}
+	}
 
 	return func(w dns.ResponseWriter, r *dns.Msg) {
-		qname := r.Question[0].Name
-
-		switch r.Opcode {
-		case dns.OpcodeNotify:
-			ntype := r.Question[0].Qtype
-			lg.Printf("Received NOTIFY(%s) for zone '%s'", dns.TypeToString[ntype], qname)
-			// send NOERROR response
-			m := new(dns.Msg)
-			m.SetReply(r)
-			err := w.WriteMsg(m)
-			if err != nil {
-				lg.Printf("Error from WriteMsg(): %v", err)
-			}
-
-			if _, ok := pd.RpzSources[qname]; ok {
-				lg.Printf("Received Notify for known zone %s. Fetching from upstream", qname)
-				zonech <- RpzRefresh{
-					Name:     qname, // send zone name into RefreshEngine
-					ZoneType: pd.RpzSources[qname].ZoneType,
-				}
-			}
-			lg.Printf("Notify message: %v\n", m.String())
-
+		if len(r.Question) != 1 {
+			refuse(w, r, dns.RcodeFormatError)
 			return
-
-		case dns.OpcodeQuery:
-			qtype := r.Question[0].Qtype
-			lg.Printf("Zone %s %s request from %s", qname, dns.TypeToString[qtype], w.RemoteAddr())
-			if pd.rpzOut.serves(r) {
-				// SOA, AXFR and IXFR of the RPZ: xfr serves the zone.
-				pd.rpzOut.handler.ServeDNS(w, r)
-			} else if zd, ok := pd.RpzSources[qname]; ok {
-				// The qname is equal to the name of a zone we have
-				err := ApexResponder(w, r, zd, qname, qtype, lg)
-				if err != nil {
-					lg.Printf("Error from ApexResponder(): %v", err)
-				}
-			} else {
-				lg.Printf("DnsHandler: Qname is '%s', which is not a known zone.", qname)
-				known_zones := []string{pd.Rpz.ZoneName}
-				for z := range pd.RpzSources {
-					known_zones = append(known_zones, z)
-				}
-				lg.Printf("DnsHandler: Known zones are: %v", known_zones)
-
-				// Let's see if we can find the zone
-				if strings.HasSuffix(qname, pd.Rpz.ZoneName) {
-					lg.Printf("Query for qname %s belongs in our own RPZ \"%s\"",
-						qname, pd.Rpz.ZoneName)
-					err := pd.QueryResponder(w, r, qname, qtype, lg)
-					if err != nil {
-						lg.Printf("Error from QueryResponder(): %v", err)
-					}
-					return
-				}
-				zd := pd.FindZone(qname)
-				if zd == nil {
-					lg.Printf("After FindZone: zd==nil")
-					m := new(dns.Msg)
-					m.SetRcode(r, dns.RcodeRefused)
-					err := w.WriteMsg(m)
-					if err != nil {
-						lg.Printf("Error from WriteMsg(): %v", err)
-					}
-					return // didn't find any zone for that qname or found zone, but it is an XFR zone only
-				}
-				lg.Printf("After FindZone: zd: zd.ZoneType: %v", zd.ZoneType)
-				if zd.ZoneType == tapir.XfrZone {
-					m := new(dns.Msg)
-					m.SetRcode(r, dns.RcodeRefused)
-					err := w.WriteMsg(m)
-					if err != nil {
-						lg.Printf("Error from WriteMsg(): %v", err)
-					}
-					return // didn't find any zone for that qname or found zone, but it is an XFR zone only
-				}
-				lg.Printf("Found matching full zone for qname %s: %s", qname, zd.ZoneName)
-				err := QueryResponder(w, r, zd, qname, qtype, lg)
-				if err != nil {
-					lg.Printf("Error from QueryResponder(): %v", err)
-				}
-				return
+		}
+		q := r.Question[0]
+		qname, qtype := q.Name, q.Qtype
+		if r.Opcode != dns.OpcodeQuery || q.Qclass != dns.ClassINET {
+			lg.Printf("Zone %s %s %s from %s: refused", qname, dns.OpcodeToString[r.Opcode],
+				dns.TypeToString[qtype], w.RemoteAddr())
+			refuse(w, r, dns.RcodeRefused)
+			return
+		}
+		lg.Printf("Zone %s %s request from %s", qname, dns.TypeToString[qtype], w.RemoteAddr())
+		if dns.IsSubDomain(pd.Rpz.ZoneName, qname) {
+			lg.Printf("Query for qname %s belongs in our own RPZ \"%s\"",
+				qname, pd.Rpz.ZoneName)
+			if err := pd.QueryResponder(w, r, qname, qtype, lg); err != nil {
+				lg.Printf("Error from QueryResponder(): %v", err)
 			}
 			return
-
-		default:
-			lg.Printf("Error: unable to handle msgs of type %s",
-				dns.OpcodeToString[r.Opcode])
 		}
-	}
-}
-
-func ApexResponder(w dns.ResponseWriter, r *dns.Msg, zd *tapir.ZoneData,
-	qname string, qtype uint16, lg *log.Logger) error {
-	m := new(dns.Msg)
-	m.SetReply(r)
-	m.MsgHdr.Authoritative = true
-
-	apex := zd.Owners[zd.OwnerIndex[zd.ZoneName]]
-	// zd.Logger.Printf("*** Ownerindex(%s)=%d apex: %v", zd.ZoneName, zd.OwnerIndex[zd.ZoneName], apex)
-	var glue tapir.RRset
-
-	switch qtype {
-	//	case dns.TypeAXFR, dns.TypeIXFR:
-	//	log.Printf("We have the zone %s, so let's try to serve it", qname)
-	//	log.Printf("SOA: %s", zd.SOA.String())
-	//	log.Printf("BodyRRs: %d (+ %d apex RRs)", len(zd.BodyRRs), zd.ApexLen)
-
-	//		zd.Logger.Printf("ApexResponder: sending zone %s with %d body RRs to XfrOut",
-	//			zd.ZoneName, len(zd.RRs))
-
-	//		_, err := zd.ZoneTransferOut(w, r)
-	//		if err != nil {
-	//			zd.Logger.Printf("ApexResponder: error serving zone %s: %v", zd.ZoneName, err)
-	//		}
-	//		return nil
-	case dns.TypeSOA:
-		// zd.Logger.Printf("There are %d SOA RRs in %s. rrset: %v", len(apex.RRtypes[dns.TypeSOA].RRs),
-		// 			   zd.ZoneName, apex.RRtypes[dns.TypeSOA])
-		m.Answer = append(m.Answer, dns.RR(&zd.SOA))
-		m.Ns = append(m.Ns, apex.RRtypes[dns.TypeNS].RRs...)
-		glue = *zd.FindGlue(apex.RRtypes[dns.TypeNS])
-		m.Extra = append(m.Extra, glue.RRs...)
-
-	default:
-		// every apex query we don't want to deal with
-		m.MsgHdr.Rcode = dns.RcodeRefused
-		m.Ns = append(m.Ns, zd.NSrrs...)
-	}
-	err := w.WriteMsg(m)
-	if err != nil {
-		lg.Printf("Error from WriteMsg(): %v", err)
-	}
-	return nil
-}
-
-// 0. Check for *any* existence of qname
-// 1. [OK] For a qname below zone, first check if there is a delegation. If so--> send referral
-// 2. If no delegation, check for exact match
-// 3. [OK] If no exact match, check for CNAME match
-// 4. If no CNAME match, check for wild card match
-// 5. Give up.
-
-func QueryResponder(w dns.ResponseWriter, r *dns.Msg, zd *tapir.ZoneData, qname string, qtype uint16, lg *log.Logger) error {
-
-	m := new(dns.Msg)
-	m.SetReply(r)
-	m.MsgHdr.Authoritative = true
-
-	var apex tapir.OwnerData
-
-	switch zd.ZoneType {
-	case 2:
-		apex = zd.Data[zd.ZoneName]
-	case 3:
-		apex = zd.Owners[zd.OwnerIndex[zd.ZoneName]]
-	}
-
-	returnNXDOMAIN := func() {
-		// return NXDOMAIN
-		m.MsgHdr.Rcode = dns.RcodeNameError
-		m.Ns = append(m.Ns, apex.RRtypes[dns.TypeSOA].RRs...)
-		err := w.WriteMsg(m)
-		if err != nil {
-			lg.Printf("Error from WriteMsg(): %v", err)
-		}
-	}
-
-	// log.Printf("Zone %s Data: %v", zd.ZoneName, zd.Data)
-
-	var owner tapir.OwnerData
-	switch zd.ZoneType {
-	case tapir.MapZone, tapir.RpzZone:
-		if tmp, exist := zd.Data[qname]; exist {
-			owner = tmp
-		} else {
-			returnNXDOMAIN()
-			return nil
-		}
-
-	case tapir.SliceZone:
-		if _, ok := zd.OwnerIndex[qname]; !ok {
-			// return NXDOMAIN
-			m.MsgHdr.Rcode = dns.RcodeNameError
-			m.Ns = append(m.Ns, apex.RRtypes[dns.TypeSOA].RRs...)
-			err := w.WriteMsg(m)
-			if err != nil {
-				lg.Printf("Error from WriteMsg(): %v", err)
+		if f := pd.rpzIn.holding(qname); f != nil {
+			if err := f.answer(w, r, qname, qtype); err != nil {
+				lg.Printf("Error answering %s in RPZ feed %s: %v", qname, f.zone.ZoneName, err)
 			}
-			return nil
+			return
 		}
-
-		owner = zd.Owners[zd.OwnerIndex[qname]]
-	default:
-		POPExiter("Error: QueryResponder: unknown zone type: %d", zd.ZoneType)
+		lg.Printf("DnsHandler: qname %s is in no zone pop answers for", qname)
+		refuse(w, r, dns.RcodeRefused)
 	}
-
-	var glue *tapir.RRset
-
-	// 0. Check for *any existence of qname in zone
-	if len(owner.RRtypes) == 0 {
-		m.MsgHdr.Rcode = dns.RcodeNameError
-		m.Ns = append(m.Ns, apex.RRtypes[dns.TypeSOA].RRs...)
-		err := w.WriteMsg(m)
-		if err != nil {
-			lg.Printf("Error from WriteMsg(): %v", err)
-		}
-		return nil
-	}
-
-	// 2. Check for qname + CNAME
-	// if len(zd.Data[qname].RRtypes) == 1 {
-	if len(owner.RRtypes) == 1 {
-		for k, v := range owner.RRtypes {
-			if k == dns.TypeCNAME {
-				if len(v.RRs) > 1 {
-					// XXX: NSD will not even load a zone with multiple CNAMEs. Better to check during load...
-					log.Printf("QueryResponder: Zone %s: Illegal content: multiple CNAME RRs: %v", zd.ZoneName, v)
-				}
-				m.Answer = append(m.Answer, v.RRs...)
-				tgt := v.RRs[0].(*dns.CNAME).Target
-				if strings.HasSuffix(tgt, zd.ZoneName) {
-					if tgtrrset, ok := zd.Owners[zd.OwnerIndex[tgt]].RRtypes[qtype]; ok {
-						m.Answer = append(m.Answer, tgtrrset.RRs...)
-						m.Ns = append(m.Ns, apex.RRtypes[dns.TypeNS].RRs...)
-						glue = zd.FindGlue(apex.RRtypes[dns.TypeNS])
-						m.Extra = append(m.Extra, glue.RRs...)
-					}
-					err := w.WriteMsg(m)
-					if err != nil {
-						lg.Printf("Error from WriteMsg(): %v", err)
-					}
-					return nil
-				}
-			}
-		}
-	}
-
-	// 2. Check for exact match qname+qtype
-	switch qtype {
-	case dns.TypeTXT, dns.TypeMX, dns.TypeA, dns.TypeAAAA:
-		lg.Printf("Apex data[%s]:\n", zd.ZoneName)
-		for rrt, d := range apex.RRtypes {
-			lg.Printf("%s: %v", dns.TypeToString[rrt], d)
-		}
-
-		lg.Printf("Qname data[%s]:\n", qname)
-		for rrt, d := range owner.RRtypes {
-			lg.Printf("%s: %v", dns.TypeToString[rrt], d)
-		}
-
-		if _, ok := owner.RRtypes[qtype]; ok && len(owner.RRtypes[qtype].RRs) > 0 {
-			m.Answer = append(m.Answer, owner.RRtypes[qtype].RRs...)
-			m.Ns = append(m.Ns, apex.RRtypes[dns.TypeNS].RRs...)
-			glue = zd.FindGlue(apex.RRtypes[dns.TypeNS])
-			m.Extra = append(m.Extra, glue.RRs...)
-		} else {
-			m.Ns = append(m.Ns, apex.RRtypes[dns.TypeSOA].RRs...)
-		}
-		err := w.WriteMsg(m)
-		if err != nil {
-			lg.Printf("Error from WriteMsg(): %v", err)
-		}
-		return nil
-
-	default:
-		// everything we don't want to deal with
-		m.MsgHdr.Rcode = dns.RcodeRefused
-		m.Ns = append(m.Ns, apex.RRtypes[dns.TypeNS].RRs...)
-		glue = zd.FindGlue(apex.RRtypes[dns.TypeNS])
-		m.Extra = append(m.Extra, glue.RRs...)
-		err := w.WriteMsg(m)
-		if err != nil {
-			lg.Printf("Error from WriteMsg(): %v", err)
-		}
-	}
-	return nil
 }
 
 func (pd *PopData) QueryResponder(w dns.ResponseWriter, r *dns.Msg, qname string, qtype uint16, lg *log.Logger) error {
@@ -357,6 +126,17 @@ func (pd *PopData) QueryResponder(w dns.ResponseWriter, r *dns.Msg, qname string
 		}
 	}
 
+	// The apex: xfr answers its SOA, AXFR and IXFR, and pop the rest.
+	if strings.EqualFold(dns.Fqdn(qname), snap.ZoneName) {
+		if qtype == dns.TypeNS || qtype == dns.TypeANY {
+			m.Answer = append(m.Answer, snap.NSrrs...)
+		}
+		if len(m.Answer) == 0 {
+			m.Ns = append(m.Ns, dns.RR(&soa))
+		}
+		return w.WriteMsg(m)
+	}
+
 	if tn, exist := snap.Data[qname]; exist {
 		m.MsgHdr.Rcode = dns.RcodeSuccess
 		switch qtype {
@@ -373,37 +153,5 @@ func (pd *PopData) QueryResponder(w dns.ResponseWriter, r *dns.Msg, qname string
 		return nil
 	}
 	returnNXDOMAIN()
-	return nil
-}
-
-func (pd *PopData) FindZone(qname string) *tapir.ZoneData {
-	var tzone string
-	labels := strings.Split(qname, ".")
-	for i := 1; i < len(labels)-1; i++ {
-		tzone = strings.Join(labels[i:], ".")
-		log.Printf("FindZone for qname='%s': testing '%s'", qname, tzone)
-		if z, ok := pd.RpzSources[tzone]; ok {
-			log.Printf("Yes, zone=%s for qname=%s", tzone, qname)
-			return z
-		}
-	}
-	log.Printf("FindZone: no zone for qname=%s found", qname)
-	return nil
-}
-
-func (pd *PopData) FindZoneNG(qname string) *tapir.ZoneData {
-	i := strings.Index(qname, ".")
-	for {
-		if i == -1 {
-			break // done
-		}
-		log.Printf("FindZone for qname='%s': testing '%s'", qname, qname[i:])
-		if z, ok := pd.RpzSources[qname[i:]]; ok {
-			log.Printf("Yes, zone=%s for qname=%s", qname[i:], qname)
-			return z
-		}
-		i = strings.Index(qname[i:], ".")
-	}
-	log.Printf("FindZone: no zone for qname=%s found", qname)
 	return nil
 }

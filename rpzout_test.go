@@ -15,14 +15,15 @@ import (
 	"time"
 
 	"github.com/dnstapir/tapir"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
-// Pop's use of xfr: its DNS handler hands xfr the RPZ's SOA, AXFR and IXFR
-// queries and answers the rest itself, xfr transfers only to those allowed,
-// and NOTIFYs the downstreams of each version.
+// Pop's use of xfr: xfr answers the RPZ's SOA, AXFR and IXFR queries and
+// hands pop's handler the rest, transfers only to those allowed, and NOTIFYs
+// the downstreams of each version.
 
-// startDNS serves pop's handler over TCP on 127.0.0.1, as DnsEngine does, and
+// startDNS serves pop's handlers over TCP on 127.0.0.1, as DnsEngine does, and
 // returns the address.
 func startDNS(t *testing.T, pd *PopData) string {
 	t.Helper()
@@ -33,8 +34,8 @@ func startDNS(t *testing.T, pd *PopData) string {
 		t.Fatal(err)
 	}
 	started := make(chan struct{})
-	srv := &dns.Server{Listener: l, Handler: dns.HandlerFunc(createHandler(conf)),
-		TsigProvider: pd.rpzOut.tsig, NotifyStartedFunc: func() { close(started) }}
+	srv := &dns.Server{Listener: l, NotifyStartedFunc: func() { close(started) }}
+	installHandlers(conf, srv)
 	go func() { _ = srv.ActivateAndServe() }()
 	<-started
 	t.Cleanup(func() { _ = srv.Shutdown() })
@@ -123,12 +124,29 @@ func TestRpzServedThroughXfr(t *testing.T) {
 	if len(r.Answer) != 1 || r.Answer[0].(*dns.SOA).Serial != 2 {
 		t.Errorf("SOA: got %v, want serial 2", r.Answer)
 	}
+	// Another type at the apex is handed to pop: the name exists.
+	m.SetQuestion("rpz.zone.", dns.TypeA)
+	if r, _, err = (&dns.Client{Net: "tcp"}).Exchange(m, addr); err != nil {
+		t.Fatal(err)
+	}
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 0 || len(r.Ns) != 1 {
+		t.Errorf("A at the apex: %s %v %v, want NODATA with the SOA", dns.RcodeToString[r.Rcode], r.Answer, r.Ns)
+	}
+	// The RPZ takes no NOTIFY: pop is its primary.
+	n := new(dns.Msg)
+	n.SetNotify("rpz.zone.")
+	if r, _, err = (&dns.Client{Net: "tcp"}).Exchange(n, addr); err != nil {
+		t.Fatal(err)
+	}
+	if r.Rcode != dns.RcodeRefused {
+		t.Errorf("NOTIFY for the RPZ: %s, want REFUSED", dns.RcodeToString[r.Rcode])
+	}
 }
 
 // Only the downstreams and services.rpz.allowtransfer may transfer the zone.
 func TestRpzTransferRefusedToOthers(t *testing.T) {
 	pd, _ := newSeamTestPopData(0)
-	out, err := newRpzOut("rpz.zone.", nil, []string{"192.0.2.0/24"}, nil, discardLogger())
+	out, err := newRpzOut("rpz.zone.", nil, []string{"192.0.2.0/24"}, nil, xfr.Timing{}, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +225,7 @@ func TestRpzNotifiesDownstreams(t *testing.T) {
 
 	pd, l := newSeamTestPopData(0)
 	pd.Downstreams = map[string]RpzDownstream{"127.0.0.1": {Address: "127.0.0.1", Port: port}}
-	out, err := newRpzOut("rpz.zone.", pd.Downstreams, nil, nil, discardLogger())
+	out, err := newRpzOut("rpz.zone.", pd.Downstreams, nil, nil, xfr.Timing{}, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}

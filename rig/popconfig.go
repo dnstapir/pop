@@ -94,7 +94,7 @@ services:
       active:      true
 
 service:
-   reset_soa_serial: false
+   minrefresh:       1
    maxrefresh:       3600
 
 apiserver:
