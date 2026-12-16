@@ -91,26 +91,6 @@ func countSnapshotOps(fd *ast.FuncDecl, method string) int {
 	return n
 }
 
-// callsAnyOf reports which of the named methods a function calls.
-func callsAnyOf(fd *ast.FuncDecl, names ...string) []string {
-	want := map[string]bool{}
-	for _, n := range names {
-		want[n] = true
-	}
-	var found []string
-	ast.Inspect(fd, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && want[sel.Sel.Name] {
-			found = append(found, sel.Sel.Name)
-		}
-		return true
-	})
-	return found
-}
-
 // A response must be served from exactly ONE snapshot.
 //
 // The snapshot is immutable, so serving from a slightly stale publish is always
@@ -130,9 +110,6 @@ func TestOneSnapshotLoadPerResponse(t *testing.T) {
 	// each other up. If a second publisher were ever added, this load-then-
 	// store would become a lost-update race and that test would fail first.
 	allowed := map[string]int{
-		"RpzAxfrOut":      1, // public entry point: pins, then delegates
-		"RpzIxfrOut":      1, // ditto
-		"RpzResponder":    1, // pins once and threads it into the workers
 		"QueryResponder":  1,
 		"RefreshEngine":   1, // engine's own read-back
 		"GenerateRpzAxfr": 1, // engine: read-modify-publish
@@ -157,25 +134,6 @@ func TestOneSnapshotLoadPerResponse(t *testing.T) {
 	}
 }
 
-// The snapshot-taking workers must not reload, and the entry point that pins
-// must not call the wrappers that pin again.
-func TestServingWorkersDoNotRepin(t *testing.T) {
-	for _, fi := range packageFuncs(t) {
-		switch fi.name {
-		case "rpzAxfrOutFrom", "rpzIxfrOutFrom":
-			if n := countSnapshotOps(fi.decl, "Load"); n != 0 {
-				t.Errorf("%s calls snapshot.Load() %d times; it is given a snapshot precisely so it does not", fi.name, n)
-			}
-		case "RpzResponder":
-			// Calling the public wrappers would re-pin and reintroduce the tear.
-			if got := callsAnyOf(fi.decl, "RpzAxfrOut", "RpzIxfrOut"); len(got) > 0 {
-				t.Errorf("RpzResponder calls %v, which pin their own snapshot. "+
-					"Use rpzAxfrOutFrom / rpzIxfrOutFrom with the snapshot it already pinned.", got)
-			}
-		}
-	}
-}
-
 // Publication belongs to the engine goroutine and nowhere else.
 //
 // The whole model rests on there being a single publisher: readers are
@@ -185,8 +143,7 @@ func TestServingWorkersDoNotRepin(t *testing.T) {
 // cheap version of the same guard.
 func TestSnapshotPublisherIsEngineOwned(t *testing.T) {
 	allowed := map[string]bool{
-		"GenerateRpzAxfr":    true, // engine: full rebuild
-		"GenerateRpzIxfr":    true, // engine: incremental publish
+		"storeSnapshot":      true, // GenerateRpzAxfr and GenerateRpzIxfr, once xfr has the version
 		"BootstrapRpzOutput": true, // startup, before the engine serves
 	}
 	for _, fi := range packageFuncs(t) {
@@ -227,9 +184,7 @@ func TestPublishDoesNotMutateRetainedSnapshot(t *testing.T) {
 		"denylist":  {},
 		"doubtlist": {"feed": {Name: "feed", Type: "doubtlist", Format: "map", Names: map[string]tapir.TapirName{}}},
 	}
-	pd.downstreamSerials = newDownstreamTracker()
-	pd.Downstreams = map[string]RpzDownstream{} // empty -> NotifyDownstreams is a no-op
-	pd.snapshot.Store(&ZoneSnapshot{
+	mustServe(pd, &ZoneSnapshot{
 		ZoneName: "rpz.zone.",
 		Serial:   1,
 		SOA:      mustSOA("rpz.zone.", 1),

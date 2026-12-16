@@ -49,21 +49,23 @@ func NewPopData(conf *Config, lg *log.Logger) (*PopData, error) {
 	pd.Lists["doubtlist"] = make(map[string]*tapir.WBGlist, 3)
 	pd.Lists["denylist"] = make(map[string]*tapir.WBGlist, 3)
 	pd.Downstreams = map[string]RpzDownstream{}
-	pd.downstreamSerials = newDownstreamTracker()
 
+	// Once, here: the RPZ's downstreams are fixed when its zone is set up in
+	// xfr (BootstrapRpzOutput). A change takes a restart.
 	err := pd.ParseOutputs()
 	if err != nil {
 		POPExiter("NewPopData: Error from ParseOutputs(): %v", err)
 	}
 	// Once, here, before anything is published. See loadCachedSerial.
-	pd.loadCachedSerial()
+	if err := pd.loadCachedSerial(); err != nil {
+		POPExiter("NewPopData: %v", err)
+	}
 
-	//	pd.Rpz.IxfrChain = map[uint32]RpzIxfr{}
 	pd.RpzSources = map[string]*tapir.ZoneData{}
 
-	err = pd.BootstrapRpzOutput()
-	if err != nil {
-		pd.Logger.Printf("Error from BootstrapRpzOutput(): %v", err)
+	// Without it pop has no output; not worth running.
+	if err := pd.BootstrapRpzOutput(); err != nil {
+		POPExiter("NewPopData: %v", err)
 	}
 
 	pd.Policy.Logger = conf.Loggers.Policy

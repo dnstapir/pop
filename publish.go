@@ -182,6 +182,13 @@ func (pd *PopData) publishPending() error {
 		pd.publishMu.Unlock()
 		return nil
 	}
+	if !pd.rpzOut.published() {
+		// Nothing is served before the first full rebuild, and it decides
+		// every name there is: these wait for it, rather than going out as a
+		// first version holding only them.
+		pd.publishMu.Unlock()
+		return nil
+	}
 	names := slices.Sorted(maps.Keys(pd.gate.pending))
 	res, err := pd.GenerateRpzIxfr(names)
 	if err != nil {
@@ -189,16 +196,18 @@ func (pd *PopData) publishPending() error {
 		pd.publishMu.Unlock()
 		return fmt.Errorf("%d names stay pending, retry scheduled: %w", len(names), err)
 	}
+	// xfr NOTIFYs the downstreams of a new version itself.
 	now := time.Now()
-	pd.gate.pending = map[string]struct{}{}
-	pd.gate.lastPublish = now
+	pd.clearPendingLocked(now)
 	pd.edmDeltaLocked(res, now)
 	pd.publishMu.Unlock()
-
-	if res.Ixfr.FromSerial != res.Ixfr.ToSerial {
-		if err := pd.NotifyDownstreams(); err != nil {
-			pd.Logger.Printf("publish: notifying downstreams: %v", err)
-		}
-	}
 	return nil
+}
+
+// clearPendingLocked records a publish that covered every pending name. The
+// caller holds publishMu.
+func (pd *PopData) clearPendingLocked(now time.Time) {
+	pd.gate.disarm()
+	pd.gate.pending = map[string]struct{}{}
+	pd.gate.lastPublish = now
 }

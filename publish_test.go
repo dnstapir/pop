@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/dnstapir/tapir"
+	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
 )
@@ -30,8 +32,6 @@ func newSeamTestPopData(cadence time.Duration) (*PopData, seamLists) {
 		DenylistAction:  tapir.DROP,
 		Doubtlist:       DoubtlistPolicy{NumSources: 1, NumSourcesAction: tapir.NXDOMAIN},
 	}
-	pd.downstreamSerials = newDownstreamTracker()
-	pd.Downstreams = map[string]RpzDownstream{} // NotifyDownstreams is a no-op
 	mk := func(name, typ string) *tapir.WBGlist {
 		return &tapir.WBGlist{Name: name, Type: typ, Format: "map", Names: map[string]tapir.TapirName{}}
 	}
@@ -41,9 +41,30 @@ func newSeamTestPopData(cadence time.Duration) (*PopData, seamLists) {
 		"denylist":  {"deny": l.deny},
 		"doubtlist": {"feed": l.doubt},
 	}
-	pd.snapshot.Store(&ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1),
+	mustServe(pd, &ZoneSnapshot{ZoneName: "rpz.zone.", Serial: 1, SOA: mustSOA("rpz.zone.", 1),
 		Data: map[string]*tapir.RpzName{}})
 	return pd, l
+}
+
+// lastDelta is the newest delta of the IXFR history xfr serves.
+func lastDelta(t *testing.T, pd *PopData) xfr.Ixfr {
+	t.Helper()
+	chain := pd.rpzOut.zone.Snapshot().IxfrChain
+	if len(chain) == 0 {
+		t.Fatal("xfr holds no IXFR history")
+	}
+	return chain[len(chain)-1]
+}
+
+// targets is the CNAME targets in rrsets: what each rule does.
+func targets(rrsets []core.RRset) []string {
+	var out []string
+	for _, rs := range rrsets {
+		for _, rr := range rs.RRs {
+			out = append(out, rr.(*dns.CNAME).Target)
+		}
+	}
+	return out
 }
 
 func list(l *tapir.WBGlist, names ...string) {
@@ -129,10 +150,10 @@ func TestBurstIsOnePublish(t *testing.T) {
 	if snap.Serial != 3 {
 		t.Errorf("serial %d after the burst, want 3", snap.Serial)
 	}
-	last := snap.IxfrChain[len(snap.IxfrChain)-1]
-	if last.FromSerial != 2 || last.ToSerial != 3 || len(last.Added) != 10 || len(last.Removed) != 0 {
+	last := lastDelta(t, pd)
+	if last.FromSerial != 2 || last.ToSerial != 3 || len(targets(last.Added)) != 10 || len(last.Removed) != 0 {
 		t.Errorf("the burst's delta is %d->%d with %d added, %d removed; want 2->3 with 10 added",
-			last.FromSerial, last.ToSerial, len(last.Added), len(last.Removed))
+			last.FromSerial, last.ToSerial, len(targets(last.Added)), len(targets(last.Removed)))
 	}
 	if pd.publishTimer() != nil {
 		t.Error("a publish is still scheduled with nothing pending")
@@ -155,10 +176,10 @@ func TestAddThenRemoveNetsOut(t *testing.T) {
 	if err := pd.publishPending(); err != nil {
 		t.Fatalf("publishPending: %v", err)
 	}
-	snap := pd.snapshot.Load()
-	if snap.Serial != 1 || len(snap.IxfrChain) != 0 {
-		t.Errorf("serial %d with %d deltas; want serial 1 and no delta: the name came and went",
-			snap.Serial, len(snap.IxfrChain))
+	served := pd.rpzOut.zone.Snapshot()
+	if s := pd.snapshot.Load().Serial; s != 1 || served.Serial != 1 || len(served.IxfrChain) != 0 {
+		t.Errorf("serial %d (xfr %d) with %d deltas; want serial 1 and no delta: the name came and went",
+			s, served.Serial, len(served.IxfrChain))
 	}
 }
 
@@ -179,11 +200,11 @@ func TestActionChangeIsDeleteAndAdd(t *testing.T) {
 	if a, ok := served(pd, "moves.example"); !ok || a != tapir.DROP {
 		t.Fatalf("denylisted too: served %v (%v), want DROP", tapir.ActionToString[a], ok)
 	}
-	snap := pd.snapshot.Load()
-	last := snap.IxfrChain[len(snap.IxfrChain)-1]
-	if len(last.Removed) != 1 || len(last.Added) != 1 ||
-		last.Removed[0].Action != tapir.NXDOMAIN || last.Added[0].Action != tapir.DROP {
-		t.Errorf("the change is not one delete of NXDOMAIN and one add of DROP: %+v", last)
+	last := lastDelta(t, pd)
+	removed, added := targets(last.Removed), targets(last.Added)
+	if len(removed) != 1 || len(added) != 1 ||
+		removed[0] != tapir.ActionToCNAMETarget[tapir.NXDOMAIN] || added[0] != tapir.ActionToCNAMETarget[tapir.DROP] {
+		t.Errorf("the change is not one delete of NXDOMAIN and one add of DROP: removed %v, added %v", removed, added)
 	}
 }
 

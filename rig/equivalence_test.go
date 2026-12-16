@@ -149,12 +149,14 @@ func TestIxfrFromUnknownSerialFallsBackToFullZone(t *testing.T) {
 	if _, err := p.WaitForRule("first.example."+p.ZoneName, NXDOMAIN, 30*time.Second); err != nil {
 		t.Fatalf("pop never served the feed: %v", err)
 	}
-	want, _ := zoneNow(t, p)
+	want, serial := zoneNow(t, p)
 
-	// A serial far below anything pop has ever published.
-	rrs, err := p.IXFR(1)
+	// A serial far below anything pop has ever published. Not 1: the first
+	// version pop serves can be serial 1 itself.
+	from := serial - 1000
+	rrs, err := p.IXFR(from)
 	if err != nil {
-		t.Fatalf("IXFR from serial 1: %v", err)
+		t.Fatalf("IXFR from serial %d: %v", from, err)
 	}
 	got, err := ApplyIXFR(ZoneBody{}, rrs)
 	if err != nil {
